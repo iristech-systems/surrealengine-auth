@@ -1,7 +1,7 @@
 """
 SurrealEngine Authentication and Authorization.
 
-Targets surrealengine 2.0.0.
+Targets surrealengine 2.2.x.
 
 Setup::
 

@@ -228,6 +228,28 @@ class TestLockout:
         assert "last_failed_at" not in stored.to_dict()
         assert "password_hash" not in stored.to_dict()
 
+    def test_memory_attempts_prunes_expired_and_evicts_oldest_over_cap(
+        self, monkeypatch
+    ):
+        from datetime import datetime, timedelta, timezone
+
+        import surrealengine_auth.service as svc
+
+        monkeypatch.setattr(svc, "_MEMORY_ATTEMPTS_CAP", 3)
+        now = datetime.now(timezone.utc)
+        svc._MEMORY_ATTEMPTS.clear()
+        svc._MEMORY_ATTEMPTS["expired_1"] = (2, now - timedelta(seconds=1200))
+        svc._MEMORY_ATTEMPTS["oldest"] = (1, now - timedelta(seconds=30))
+        svc._MEMORY_ATTEMPTS["middle"] = (1, now - timedelta(seconds=20))
+        svc._MEMORY_ATTEMPTS["newer"] = (1, now - timedelta(seconds=10))
+        svc._MEMORY_ATTEMPTS["newest"] = (1, now - timedelta(seconds=5))
+
+        svc._prune_memory_attempts(window_seconds=600)
+
+        assert "expired_1" not in svc._MEMORY_ATTEMPTS
+        assert "oldest" not in svc._MEMORY_ATTEMPTS
+        assert set(svc._MEMORY_ATTEMPTS.keys()) == {"middle", "newer", "newest"}
+
 
 class TestUserLookup:
     def test_get_by_id(self, user):
@@ -271,9 +293,17 @@ class TestUpdateUser:
         "field,value",
         [
             ("is_admin", True),
+            ("is_active", False),
+            ("confirmed_at", "2026-01-01T00:00:00Z"),
+            ("last_login", "2026-01-01T00:00:00Z"),
             ("password_hash", "forged-hash"),
             ("salt", "forged-salt"),
             ("totp_secret", "AAAABBBBCCCCDDDD"),
+            ("tf_primary_method", "email"),
+            ("tf_phone_number", "+15555550100"),
+            ("tf_email_code_hash", "forged-digest"),
+            ("tf_email_code_expires_at", "2099-01-01T00:00:00Z"),
+            ("tf_email_code_attempts", 0),
             ("tf_recovery_codes", ["attacker-controlled"]),
             ("login_token", "attacker-token"),
             ("confirmation_token_jti", "attacker-jti"),
@@ -307,6 +337,32 @@ class TestUpdateUser:
             event_type="user_updated", user_id=str(user.id)
         ).all_sync()
         assert events[0].details["updated_fields"] == ["email"]
+
+    def test_changing_email_clears_confirmation_and_email_2fa_code(self, user):
+        user.confirm_email()
+        user.generate_confirmation_token()
+        user.setup_two_factor("email")
+        code = user.issue_email_two_factor_code()
+        user.save_sync()
+        assert user.confirmed_at is not None
+
+        updated = SurrealEngineAuth.update_user(user, email="changed@example.com")
+        assert updated.confirmed_at is None
+        assert updated.confirmation_token_jti is None
+        assert updated.confirmation_token_expires_at is None
+        assert updated.tf_email_code_hash is None
+        assert updated.verify_two_factor(code) is False
+
+    def test_updating_other_fields_or_same_email_keeps_confirmation(self, user):
+        user.confirm_email()
+        confirmed_at = user.confirmed_at
+        assert confirmed_at is not None
+
+        SurrealEngineAuth.update_user(user, metadata={"tier": "pro"})
+        assert user.confirmed_at == confirmed_at
+
+        SurrealEngineAuth.update_user(user, email=user.email)
+        assert user.confirmed_at == confirmed_at
 
 
 class TestAccountState:
@@ -428,11 +484,23 @@ class TestCustomUserClass:
 
         # Rebuild the table with a string column to show what the old schema
         # did, then restore. Swapping the field alone is not enough: the table
-        # already constrains the column to a record.
+        # already constrains the column to a record, and surrealengine 2.2+
+        # precompiles ``_to_db_specs`` on the class.
         connection = get_active_connection(async_mode=False)
         connection.client.query("REMOVE TABLE security_event")
         original = SecurityEvent._fields["user_id"]
-        SecurityEvent._fields["user_id"] = StringField()
+        original_specs = SecurityEvent._to_db_specs
+        str_field = StringField()
+        str_field.name = "user_id"
+        str_field.db_field = "user_id"
+        SecurityEvent._fields["user_id"] = str_field
+        SecurityEvent._to_db_specs = tuple(
+            (fname, dbf, str_field, False, False, False)
+            if fname == "user_id"
+            else spec
+            for spec in original_specs
+            for fname, dbf in [(spec[0], spec[1])]
+        )
         try:
             SurrealEngineAuth.setup_database()
             SecurityEvent.log_event(event_type="user_activated", user_id=user.id)
@@ -441,15 +509,18 @@ class TestCustomUserClass:
             ).all_sync()
             assert stored, "the event should exist"
             assert isinstance(stored[0].user_id, str), "stored as a plain string"
-            for label, value in (("RecordID", user.id), ("str", str(user.id))):
-                assert (
-                    SecurityEvent.objects.filter_sync(
-                        event_type="user_activated", user_id=value
-                    ).all_sync()
-                    == []
-                ), f"unfindable when filtering by {label}"
+            # In surrealengine 2.2+, filtering a string column by RecordID
+            # compares a record against a string and still matches nothing,
+            # whereas RecordIDField matches both RecordID and str above.
+            assert (
+                SecurityEvent.objects.filter_sync(
+                    event_type="user_activated", user_id=user.id
+                ).all_sync()
+                == []
+            ), "unfindable when filtering a string column by RecordID"
         finally:
             SecurityEvent._fields["user_id"] = original
+            SecurityEvent._to_db_specs = original_specs
             connection.client.query("REMOVE TABLE security_event")
             SurrealEngineAuth.setup_database()
 

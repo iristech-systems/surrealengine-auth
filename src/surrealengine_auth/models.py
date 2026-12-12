@@ -1,9 +1,9 @@
 """
 Document models for surrealengine-auth.
 
-Targets surrealengine 2.0.0. The notable differences from 0.1.x:
+Targets surrealengine 2.2.x. The notable differences from 0.1.x:
 
-* ``APIKey.user`` is a ``ReferenceField`` pointing at the user record. The old
+* ``APIKey.user`` is a ``RecordIDField`` pointing at the user record. The old
   ``RelationField('user_keys')`` edge no longer exists; the reference is both
   simpler to query and filterable, which is what the service layer needs.
   Keys are reached with :meth:`UserBuiltin.get_api_keys`.

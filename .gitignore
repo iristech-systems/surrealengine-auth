@@ -35,3 +35,9 @@ ENV/
 # OS specific files
 .DS_Store
 Thumbs.db
+
+# Coverage & SonarQube local artifacts
+.coverage
+.coverage.*
+coverage.xml
+.scannerwork/

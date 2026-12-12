@@ -258,3 +258,63 @@ class TestTwoFactorTemplate:
 
     def test_does_not_promise_a_window_when_unknown(self):
         assert self._expiry_line(None) == "This code expires shortly."
+
+
+class TestPasswordlessTemplate:
+    """Passwordless login emails must state the real token lifetime."""
+
+    def _rendered(self, expires_in):
+        from surrealengine_auth import SurrealEngineAuth as Svc
+        from surrealengine_auth.email_service import _as_minutes
+
+        service = Svc.get_email_service()
+        return service._render(
+            "passwordless_login",
+            {
+                "user": type("U", (), {"username": "nina"})(),
+                "login_link": "https://example.com/login/tok",
+                "expires_in": expires_in,
+                "expires_minutes": _as_minutes(expires_in),
+            },
+        )
+
+    @pytest.mark.parametrize(
+        "expires_in,expected",
+        [
+            (3600, "This link will expire in 60 minutes and can only be used once."),
+            (120, "This link will expire in 2 minutes and can only be used once."),
+            (45, "This link will expire in 1 minute and can only be used once."),
+        ],
+    )
+    def test_states_the_real_window_in_text_and_html(self, expires_in, expected):
+        rendered = self._rendered(expires_in)
+        assert expected in rendered["text"]
+        assert expected in rendered["html"]
+
+    def test_does_not_promise_a_window_when_unknown(self):
+        rendered = self._rendered(None)
+        expected = "This link expires shortly and can only be used once."
+        assert expected in rendered["text"]
+        assert expected in rendered["html"]
+
+    def test_service_forwards_expires_in_to_mailer(self, user):
+        captured = []
+
+        class StubMailer:
+            def send_passwordless_login_link_sync(
+                self, u, link, expires_in=None
+            ):
+                captured.append((u.email, link, expires_in))
+                return True
+
+        original = SurrealEngineAuth._email_service
+        SurrealEngineAuth._email_service = StubMailer()
+        try:
+            ok = SurrealEngineAuth.send_passwordless_login_link(
+                user, "https://example.com", expires_in=900
+            )
+            assert ok is True
+            assert len(captured) == 1
+            assert captured[0][2] == 900
+        finally:
+            SurrealEngineAuth._email_service = original

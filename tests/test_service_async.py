@@ -12,6 +12,7 @@ from surrealengine_auth.models import SecurityEvent
 from surrealengine_auth.service import (
     AuthenticationError,
     LockoutError,
+    PermissionDenied,
     SurrealEngineAuth,
 )
 
@@ -259,3 +260,46 @@ class TestAsyncEmailTwoFactor:
             event_type="two_factor_code_send_failed", user_id=async_user.id
         ).all()
         assert events[0].details["reason"] == "Email 2FA not configured"
+
+
+class TestUpdateUserAsync:
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("is_active", False),
+            ("confirmed_at", "2026-01-01T00:00:00Z"),
+            ("last_login", "2026-01-01T00:00:00Z"),
+            ("tf_primary_method", "email"),
+            ("tf_email_code_hash", "forged"),
+        ],
+    )
+    async def test_protected_fields_are_refused(self, async_user, field, value):
+        with pytest.raises(PermissionDenied):
+            await SurrealEngineAuth.update_user_async(async_user, **{field: value})
+
+    async def test_changing_email_clears_confirmation_and_email_2fa_code(
+        self, async_user
+    ):
+        await async_user.confirm_email_async()
+        await async_user.generate_confirmation_token_async()
+        await async_user.setup_two_factor_async("email")
+        code = async_user.issue_email_two_factor_code()
+        await async_user.save()
+        assert async_user.confirmed_at is not None
+
+        updated = await SurrealEngineAuth.update_user_async(
+            async_user, email="changed-async@example.com"
+        )
+        assert updated.confirmed_at is None
+        assert updated.confirmation_token_jti is None
+        assert updated.confirmation_token_expires_at is None
+        assert updated.tf_email_code_hash is None
+        assert await updated.verify_two_factor_async(code) is False
+
+    async def test_same_email_preserves_confirmation(self, async_user):
+        await async_user.confirm_email_async()
+        confirmed_at = async_user.confirmed_at
+        assert confirmed_at is not None
+
+        await SurrealEngineAuth.update_user_async(async_user, email=async_user.email)
+        assert async_user.confirmed_at == confirmed_at

@@ -22,6 +22,7 @@ Compatibility notes for 0.1.x
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -29,6 +30,8 @@ from typing import Any, Dict, List, Optional, Tuple, Type
 
 from surrealengine.context import get_active_connection
 from surrealengine.exceptions import DoesNotExist
+from surrealengine.fields import EmailField
+from surrealengine.surrealql import escape_identifier, escape_literal
 
 from . import security
 from .email_service import EmailService
@@ -127,6 +130,120 @@ def _optional_object_types(sql: str) -> str:
     return sql[: match.start()] + "TYPE option<object>" + sql[match.end() :]
 
 
+def _migration_clause_for(sql: str, field: Any, model_field: Any) -> str:
+    """Build a SurrealDB 4 ``MIGRATE EXISTING ROWS`` clause for ``field``.
+
+    SurrealDB 4 (compatibility level 4) rejects ``DEFINE FIELD OVERWRITE`` on a
+    populated ``SCHEMAFULL`` table when the new field type/assertion does not
+    accept every value the old definition allowed (for example tightening a
+    legacy ``SCHEMALESS`` column from ``option<string>`` to ``string`` or from
+    ``option<string>`` to ``option<record>``).
+
+    Each migration name must be unique per table and definition in SurrealDB 4,
+    so we derive it deterministically from the field name and SQL statement.
+    This clause is only appended on retry when SurrealDB explicitly asks for
+    ``MIGRATE EXISTING ROWS``, keeping SurrealDB 3.x servers compatible.
+    """
+    type_str = (getattr(field, "type", "") or "").lower()
+    is_record = "record" in type_str
+    transform = (
+        "IF type::is_string($value) THEN type::record($value) ELSE $value END"
+        if is_record
+        else "$value"
+    )
+
+    if not getattr(field, "required", False):
+        fallback = "NONE"
+    elif getattr(field, "choices", None):
+        first = field.choices[0]
+        if isinstance(first, str):
+            fallback = escape_literal(first, allow_record_id_str=False)
+        elif isinstance(first, bool):
+            fallback = "true" if first else "false"
+        else:
+            fallback = str(first)
+    elif isinstance(model_field, EmailField):
+        fallback = '"invalid@invalid.local"'
+    elif "datetime" in type_str:
+        fallback = "d'1970-01-01T00:00:00Z'"
+    elif "bool" in type_str:
+        fallback = "false"
+    elif any(token in type_str for token in ("int", "float", "number", "decimal")):
+        fallback = "0"
+    elif is_record:
+        target_match = re.search(r"record<([^>]+)>", type_str)
+        target_table = (
+            target_match.group(1).strip("`⟨⟩") if target_match else "user"
+        )
+        fallback = f"r'{target_table}:__migrated__'"
+    elif "array" in type_str or "set" in type_str:
+        fallback = "[]"
+    elif "object" in type_str:
+        fallback = "{}"
+    else:
+        fallback = '""'
+
+    raw_name = getattr(field, "name", "field") or "field"
+    clean_name = re.sub(r"[^a-zA-Z0-9_]", "_", raw_name)
+    digest = hashlib.sha256(sql.encode("utf-8")).hexdigest()[:8]
+    mig_name = f"mig_{clean_name}_{digest}"
+
+    return f" MIGRATE EXISTING ROWS AS {mig_name} USING {transform} FALLBACK {fallback}"
+
+
+def _needs_row_migration(exc: Exception) -> bool:
+    """True when SurrealDB 4 asked for ``MIGRATE EXISTING ROWS``."""
+    return "MIGRATE EXISTING ROWS" in str(exc)
+
+
+_BLOCKING_INDEX_RE = re.compile(
+    r"the index [`'\"]([^`'\" ]+)[`'\"] reads it"
+)
+
+
+def _blocking_index_name(exc: Exception) -> Optional[str]:
+    """Return the index name blocking a SurrealDB 4 field migration, if any."""
+    match = _BLOCKING_INDEX_RE.search(str(exc))
+    return match.group(1) if match else None
+
+
+def _extract_table_indexes(info_result: Any) -> Dict[str, str]:
+    """Parse the ``indexes`` map returned by ``INFO FOR TABLE <name>``."""
+    if not info_result:
+        return {}
+    entry = info_result[0] if isinstance(info_result, list) else info_result
+    if isinstance(entry, list) and entry:
+        entry = entry[0]
+    if isinstance(entry, dict) and isinstance(entry.get("indexes"), dict):
+        return dict(entry["indexes"])
+    return {}
+
+
+def _field_specs_for(model: Type) -> List[Tuple[str, Any, Any]]:
+    """Return ``(sql, field_def, model_field)`` tuples for ``model``."""
+    from surrealengine.table import Table
+
+    specs: List[Tuple[str, Any, Any]] = []
+    collection = model._get_collection_name()
+    model_fields = getattr(model, "_fields", {})
+    by_db_name = {
+        getattr(mf, "db_field", name): mf for name, mf in model_fields.items()
+    }
+    for field in model._build_fielddefs(True):
+        model_field = by_db_name.get(field.name)
+        for raw in Table._build_field_sql_recursive(collection, field):
+            # "DEFINE FIELD x ON t ..." -> "DEFINE FIELD OVERWRITE x ON t ..."
+            # surrealengine 2.1.0+ already emits OVERWRITE for .* sub-fields,
+            # so only add it when it is not already present.
+            if raw.startswith("DEFINE FIELD OVERWRITE "):
+                sql = raw
+            else:
+                sql = raw.replace("DEFINE FIELD ", "DEFINE FIELD OVERWRITE ", 1)
+            final_sql = _optional_object_types(sql) if not field.required else sql
+            specs.append((final_sql, field, model_field))
+    return specs
+
+
 def _field_defs_for(model: Type) -> List[str]:
     """Return the ``DEFINE FIELD`` statements for ``model``, as OVERWRITE.
 
@@ -136,18 +253,7 @@ def _field_defs_for(model: Type) -> List[str]:
     safe to re-run -- it redefines the field in place, leaves existing rows
     untouched, and is what lets a 0.1.x column take on a new type.
     """
-    from surrealengine.table import Table
-
-    statements: List[str] = []
-    collection = model._get_collection_name()
-    for field in model._build_fielddefs(True):
-        for raw in Table._build_field_sql_recursive(collection, field):
-            # "DEFINE FIELD x ON t ..." -> "DEFINE FIELD OVERWRITE x ON t ..."
-            sql = raw.replace("DEFINE FIELD ", "DEFINE FIELD OVERWRITE ", 1)
-            statements.append(
-                _optional_object_types(sql) if not field.required else sql
-            )
-    return statements
+    return [sql for sql, _, _ in _field_specs_for(model)]
 
 
 def _converge_table_sync(model: Type) -> None:
@@ -160,21 +266,88 @@ def _converge_table_sync(model: Type) -> None:
     errors on a field that already exists, and redefining a column without
     ``OVERWRITE`` leaves the table rejecting writes once it holds a value of
     the old type.
+
+    On SurrealDB 4 (compatibility level 4), tightening a field definition on a
+    populated ``SCHEMAFULL`` table requires an explicit ``MIGRATE EXISTING
+    ROWS`` clause, and any index reading the field must be temporarily removed
+    during the migration and restored afterwards.
     """
     connection = get_active_connection(async_mode=False)
-    name = model._get_collection_name()
+    name = escape_identifier(model._get_collection_name())
     connection.client.query(f"DEFINE TABLE OVERWRITE {name} SCHEMAFULL")
-    for sql in _field_defs_for(model):
-        connection.client.query(sql)
+
+    removed_indexes: Dict[str, str] = {}
+    cached_indexes: Optional[Dict[str, str]] = None
+    try:
+        for sql, field_def, model_field in _field_specs_for(model):
+            try:
+                connection.client.query(sql)
+            except Exception as exc:
+                if not _needs_row_migration(exc):
+                    raise
+                migrated_sql = sql + _migration_clause_for(
+                    sql, field_def, model_field
+                )
+                while True:
+                    try:
+                        connection.client.query(migrated_sql)
+                        break
+                    except Exception as mig_exc:
+                        idx_name = _blocking_index_name(mig_exc)
+                        if not idx_name or idx_name in removed_indexes:
+                            raise
+                        if cached_indexes is None:
+                            info = connection.client.query(f"INFO FOR TABLE {name}")
+                            cached_indexes = _extract_table_indexes(info)
+                        if idx_name in cached_indexes:
+                            removed_indexes[idx_name] = cached_indexes[idx_name]
+                        connection.client.query(
+                            f"REMOVE INDEX {escape_identifier(idx_name)} ON {name}"
+                        )
+    finally:
+        for idx_sql in removed_indexes.values():
+            connection.client.query(idx_sql)
 
 
 async def _converge_table_async(model: Type) -> None:
     """Async counterpart of :func:`_converge_table_sync`."""
     connection = get_active_connection(async_mode=True)
-    name = model._get_collection_name()
+    name = escape_identifier(model._get_collection_name())
     await connection.client.query(f"DEFINE TABLE OVERWRITE {name} SCHEMAFULL")
-    for sql in _field_defs_for(model):
-        await connection.client.query(sql)
+
+    removed_indexes: Dict[str, str] = {}
+    cached_indexes: Optional[Dict[str, str]] = None
+    try:
+        for sql, field_def, model_field in _field_specs_for(model):
+            try:
+                await connection.client.query(sql)
+            except Exception as exc:
+                if not _needs_row_migration(exc):
+                    raise
+                migrated_sql = sql + _migration_clause_for(
+                    sql, field_def, model_field
+                )
+                while True:
+                    try:
+                        await connection.client.query(migrated_sql)
+                        break
+                    except Exception as mig_exc:
+                        idx_name = _blocking_index_name(mig_exc)
+                        if not idx_name or idx_name in removed_indexes:
+                            raise
+                        if cached_indexes is None:
+                            info = await connection.client.query(
+                                f"INFO FOR TABLE {name}"
+                            )
+                            cached_indexes = _extract_table_indexes(info)
+                        if idx_name in cached_indexes:
+                            removed_indexes[idx_name] = cached_indexes[idx_name]
+                        await connection.client.query(
+                            f"REMOVE INDEX {escape_identifier(idx_name)} ON {name}"
+                        )
+    finally:
+        for idx_sql in removed_indexes.values():
+            await connection.client.query(idx_sql)
 
 
 class SurrealEngineAuth:
@@ -341,6 +514,7 @@ class SurrealEngineAuth:
         count, _ = _MEMORY_ATTEMPTS.get(key, (0, None))
         count += 1
         _MEMORY_ATTEMPTS[key] = (count, _utcnow())
+        _prune_memory_attempts(max(cls.attempt_window_seconds, cls.lockout_seconds))
         return count
 
     @classmethod
@@ -1062,7 +1236,7 @@ class SurrealEngineAuth:
         users counted as one. ``GROUP ALL`` collapses to a single row.
         """
         connection = get_active_connection(async_mode=False)
-        table = cls._user_class._get_collection_name()
+        table = escape_identifier(cls._user_class._get_collection_name())
         rows = connection.query(f"SELECT count() FROM {table} GROUP ALL")
         if not rows or not rows[0]:
             return 0
@@ -1078,7 +1252,7 @@ class SurrealEngineAuth:
     async def _count_users_async(cls) -> int:
         """Total number of user records (async). See :meth:`_count_users_sync`."""
         connection = get_active_connection(async_mode=True)
-        table = cls._user_class._get_collection_name()
+        table = escape_identifier(cls._user_class._get_collection_name())
         rows = await connection.query(f"SELECT count() FROM {table} GROUP ALL")
         if not rows or not rows[0]:
             return 0
@@ -1132,14 +1306,20 @@ class SurrealEngineAuth:
         }
 
     #: Fields that :meth:`update_user` refuses to set. Each one either grants
-    #: privilege or is a credential; setting them from request data is how
-    #: 0.1.x allowed privilege escalation and hash replacement.
+    #: privilege, is a credential, or has a dedicated lifecycle method that
+    #: must enforce side effects (for example deactivation revokes keys and
+    #: email confirmation must verify ownership).
     PROTECTED_FIELDS = frozenset(
         {
             "id",
             "password_hash",
             "salt",
             "totp_secret",
+            "tf_primary_method",
+            "tf_phone_number",
+            "tf_email_code_hash",
+            "tf_email_code_expires_at",
+            "tf_email_code_attempts",
             "tf_recovery_codes",
             "tf_last_totp_step",
             "login_token",
@@ -1149,7 +1329,11 @@ class SurrealEngineAuth:
             "failed_attempts",
             "last_failed_at",
             "is_admin",
+            "is_active",
+            "confirmed_at",
+            "last_login",
             "created_at",
+            "updated_at",
         }
     )
 
@@ -1173,11 +1357,22 @@ class SurrealEngineAuth:
         if password is not None:
             user.update_password(password)
 
+        old_email = getattr(user, "email", None)
         updated_fields: List[str] = []
         for key, value in kwargs.items():
             if key not in ("ip_address", "user_agent") and hasattr(user, key):
                 setattr(user, key, value)
                 updated_fields.append(key)
+
+        if "email" in updated_fields and getattr(user, "email", None) != old_email:
+            # An email address is only trusted after confirmation; changing it
+            # must not carry the old confirmation or an emailed 2FA code forward.
+            user.confirmed_at = None
+            user.confirmation_token_jti = None
+            user.confirmation_token_expires_at = None
+            user.tf_email_code_hash = None
+            user.tf_email_code_expires_at = None
+            user.tf_email_code_attempts = 0
 
         if password is not None:
             updated_fields.append("password")
@@ -1220,11 +1415,22 @@ class SurrealEngineAuth:
         if password is not None:
             await user.update_password_async(password)
 
+        old_email = getattr(user, "email", None)
         updated_fields: List[str] = []
         for key, value in kwargs.items():
             if key not in ("ip_address", "user_agent") and hasattr(user, key):
                 setattr(user, key, value)
                 updated_fields.append(key)
+
+        if "email" in updated_fields and getattr(user, "email", None) != old_email:
+            # An email address is only trusted after confirmation; changing it
+            # must not carry the old confirmation or an emailed 2FA code forward.
+            user.confirmed_at = None
+            user.confirmation_token_jti = None
+            user.confirmation_token_expires_at = None
+            user.tf_email_code_hash = None
+            user.tf_email_code_expires_at = None
+            user.tf_email_code_attempts = 0
 
         if password is not None:
             updated_fields.append("password")
@@ -1852,7 +2058,7 @@ class SurrealEngineAuth:
         token = user.generate_login_token(expires_in)
         link = f"{base_url.rstrip('/')}/login/{token}"
         result = cls.get_email_service().send_passwordless_login_link_sync(
-            user, link
+            user, link, expires_in=expires_in
         )
         SecurityEvent.log_event(
             event_type="passwordless_login_link_sent" if result
@@ -1896,15 +2102,36 @@ class SurrealEngineAuth:
         return user
 
 
-#: Failure counters for identifiers with no user record, which have nowhere
-#: to persist state. Process-local, so it does not survive a restart and does
-#: not apply to a multi-process deployment. Swap in a shared store by
-#: overriding :meth:`SurrealEngineAuth._bump_attempts`.
 #: Failure counters for identifiers with no user record, keyed by fingerprint.
 #: Values are ``(count, last_failure_at)``. Process-local by necessity: there
 #: is no record to hold the state, so a restart resets it and a multi-process
-#: deployment counts per process rather than globally.
+#: deployment counts per process rather than globally. Swap in a shared store
+#: by overriding :meth:`SurrealEngineAuth._bump_attempts`.
 _MEMORY_ATTEMPTS: Dict[str, Tuple[int, Optional[datetime]]] = {}
+_MEMORY_ATTEMPTS_CAP = 10_000
+
+
+def _prune_memory_attempts(window_seconds: int) -> None:
+    """Bound process-local lockout state against identifier-spray growth."""
+    if len(_MEMORY_ATTEMPTS) <= _MEMORY_ATTEMPTS_CAP:
+        return
+    cutoff = _utcnow() - timedelta(seconds=max(window_seconds, 1))
+    expired = [
+        key
+        for key, (_, last) in _MEMORY_ATTEMPTS.items()
+        if last is None or _as_utc(last) < cutoff
+    ]
+    for key in expired:
+        _MEMORY_ATTEMPTS.pop(key, None)
+    if len(_MEMORY_ATTEMPTS) <= _MEMORY_ATTEMPTS_CAP:
+        return
+    # Still over cap: drop oldest entries first.
+    overflow = len(_MEMORY_ATTEMPTS) - _MEMORY_ATTEMPTS_CAP
+    for key, _ in sorted(
+        _MEMORY_ATTEMPTS.items(),
+        key=lambda item: item[1][1] or datetime.min.replace(tzinfo=timezone.utc),
+    )[:overflow]:
+        _MEMORY_ATTEMPTS.pop(key, None)
 
 
 def _is_unique_violation(exc: Exception) -> bool:

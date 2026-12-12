@@ -12,16 +12,13 @@ Requires **Python 3.11+** and **surrealengine 2.x**.
 pip install surrealengine-auth
 ```
 
-SurrealDB 3 is still a pre-release, and `surrealengine` 2.x depends on it. This
-package requires it explicitly, so the above normally just works, but if your
-resolver refuses (older pip, or a strict index) enable pre-releases:
+The package targets `surrealengine` 2.2.x (`surrealdb>=3.0.0,<4`, including the
+embedded SurrealDB 4.0 engine). If your resolver needs help, install the
+matching SurrealDB SDK explicitly:
 
 ```bash
-pip install --pre surrealengine-auth
+pip install "surrealdb>=3.0.0,<4" surrealengine-auth
 ```
-
-`--pre` is pip's flag; if you use [uv](https://docs.astral.sh/uv/), the
-equivalent is `uv pip install --prerelease=allow surrealengine-auth`.
 
 Python 3.11–3.13 has prebuilt wheels. On 3.14 `surrealengine` has none, so pip
 falls back to a Rust toolchain build and needs `maturin`.

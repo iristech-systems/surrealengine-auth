@@ -248,13 +248,20 @@ class EmailService:
             },
         )
 
-    async def send_passwordless_login_link(self, user, login_link: str) -> bool:
+    async def send_passwordless_login_link(
+        self, user, login_link: str, expires_in: Optional[int] = None
+    ) -> bool:
         """Send a passwordless login link."""
         return await self.send_email(
             recipient=user.email,
             subject="Your Login Link",
             template_name="passwordless_login",
-            context={"user": user, "login_link": login_link},
+            context={
+                "user": user,
+                "login_link": login_link,
+                "expires_in": expires_in,
+                "expires_minutes": _as_minutes(expires_in),
+            },
         )
 
     def send_confirmation_email_sync(self, user, confirmation_link: str) -> bool:
@@ -282,11 +289,18 @@ class EmailService:
             },
         )
 
-    def send_passwordless_login_link_sync(self, user, login_link: str) -> bool:
+    def send_passwordless_login_link_sync(
+        self, user, login_link: str, expires_in: Optional[int] = None
+    ) -> bool:
         """Blocking :meth:`send_passwordless_login_link`."""
         return self.send_email_sync(
             recipient=user.email,
             subject="Your Login Link",
             template_name="passwordless_login",
-            context={"user": user, "login_link": login_link},
+            context={
+                "user": user,
+                "login_link": login_link,
+                "expires_in": expires_in,
+                "expires_minutes": _as_minutes(expires_in),
+            },
         )
