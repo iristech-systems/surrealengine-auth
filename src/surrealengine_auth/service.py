@@ -26,7 +26,7 @@ import hashlib
 import os
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple, Type
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Type
 
 from surrealengine.context import get_active_connection
 from surrealengine.exceptions import DoesNotExist
@@ -36,7 +36,16 @@ from surrealengine.surrealql import escape_identifier, escape_literal
 from . import security
 from .email_service import EmailService
 from .logger import get_logger
-from .models import APIKey, SecurityEvent, TOTPManager, User, UserBuiltin
+from .models import (
+    APIKey,
+    Organization,
+    OrgMembership,
+    Role,
+    SecurityEvent,
+    TOTPManager,
+    User,
+    UserBuiltin,
+)
 
 __all__ = [
     "SurrealEngineAuth",
@@ -454,16 +463,16 @@ class SurrealEngineAuth:
         """Create or converge the auth tables and indexes (sync).
 
         Safe to call repeatedly, and safe to call against a database that a
-        0.1.x release already created. Run once at application startup.
-
-        ``Model.create_table`` cannot be used for this: its ``DEFINE TABLE``
-        has no ``IF NOT EXISTS`` and its ``DEFINE FIELD`` statements error on
-        a field that already exists. Calling it twice raised
-        ``AlreadyExistsError``, and calling it against a real 0.1.x database
-        raised on the first call -- so the tables could only ever be created by
-        an application that had never run the previous version.
+        0.1.x or 0.2.x release already created. Run once at application startup.
         """
-        for model in (cls._user_class, APIKey, SecurityEvent):
+        for model in (
+            cls._user_class,
+            APIKey,
+            SecurityEvent,
+            Organization,
+            Role,
+            OrgMembership,
+        ):
             _converge_table_sync(model)
             model.create_indexes_sync()
 
@@ -473,7 +482,14 @@ class SurrealEngineAuth:
 
         Async counterpart of :meth:`setup_database`, with the same guarantees.
         """
-        for model in (cls._user_class, APIKey, SecurityEvent):
+        for model in (
+            cls._user_class,
+            APIKey,
+            SecurityEvent,
+            Organization,
+            Role,
+            OrgMembership,
+        ):
             await _converge_table_async(model)
             await model.create_indexes()
 
@@ -787,12 +803,20 @@ class SurrealEngineAuth:
         password: str,
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
+        *,
+        org_id: Optional[Any] = None,
     ) -> UserBuiltin:
         """Authenticate with a username or email and password (sync).
+
+        When ``org_id`` is provided (accepts an :class:`Organization`, record
+        ID, or slug), the organization must be active and the user must hold an
+        active :class:`OrgMembership` in it.
 
         Raises:
             LockoutError: too many recent failures for this identifier.
             AuthenticationError: invalid credentials.
+            PermissionDenied: ``org_id`` was supplied and the user is not an
+                active member of an active organization.
         """
         # One lookup serves both the lockout check and the credential check.
         user = cls._find_user_sync(username_or_email)
@@ -830,9 +854,37 @@ class SurrealEngineAuth:
         authenticated.last_login = _utcnow()
         authenticated.save_sync()
 
+        resolved_org_id: Optional[str] = None
+        if org_id is not None:
+            org = cls._resolve_org_sync(org_id)
+            resolved_org_id = security.canonical_record_id(org.id) if org else None
+            membership = (
+                cls.get_org_membership(org, authenticated)
+                if (org is not None and org.is_active)
+                else None
+            )
+            if membership is None or not membership.is_active:
+                SecurityEvent.log_event(
+                    event_type="permission_denied",
+                    user_id=authenticated.id,
+                    org_id=resolved_org_id,
+                    actor_type="user",
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                    details={
+                        "username": authenticated.username,
+                        "reason": "User is not an active member of organization",
+                    },
+                )
+                raise PermissionDenied(
+                    "User is not an active member of this organization"
+                )
+
         SecurityEvent.log_event(
             event_type="user_authenticated",
             user_id=authenticated.id,
+            org_id=resolved_org_id,
+            actor_type="user",
             ip_address=ip_address,
             user_agent=user_agent,
             details={"username": authenticated.username},
@@ -846,6 +898,8 @@ class SurrealEngineAuth:
         password: str,
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
+        *,
+        org_id: Optional[Any] = None,
     ) -> UserBuiltin:
         """Authenticate with a username or email and password (async)."""
         # One lookup serves both the lockout check and the credential check.
@@ -882,9 +936,37 @@ class SurrealEngineAuth:
         authenticated.last_login = _utcnow()
         await authenticated.save()
 
+        resolved_org_id: Optional[str] = None
+        if org_id is not None:
+            org = await cls._resolve_org_async(org_id)
+            resolved_org_id = security.canonical_record_id(org.id) if org else None
+            membership = (
+                await cls.get_org_membership_async(org, authenticated)
+                if (org is not None and org.is_active)
+                else None
+            )
+            if membership is None or not membership.is_active:
+                await SecurityEvent.log_event_async(
+                    event_type="permission_denied",
+                    user_id=authenticated.id,
+                    org_id=resolved_org_id,
+                    actor_type="user",
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                    details={
+                        "username": authenticated.username,
+                        "reason": "User is not an active member of organization",
+                    },
+                )
+                raise PermissionDenied(
+                    "User is not an active member of this organization"
+                )
+
         await SecurityEvent.log_event_async(
             event_type="user_authenticated",
             user_id=authenticated.id,
+            org_id=resolved_org_id,
+            actor_type="user",
             ip_address=ip_address,
             user_agent=user_agent,
             details={"username": authenticated.username},
@@ -901,14 +983,23 @@ class SurrealEngineAuth:
         api_key: str,
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
+        *,
+        required_scopes: Optional[Sequence[str]] = None,
+        org_id: Optional[Any] = None,
     ) -> UserBuiltin:
         """Authenticate with an API key (sync).
 
         Args:
             api_key: The bare UUID4 key as returned at creation time.
+            required_scopes: Optional iterable of scopes the key must satisfy
+                (supports wildcard matching via :func:`security.has_scopes`).
+            org_id: Optional tenant context (:class:`Organization`, record ID,
+                or slug). When provided, the organization must be active and
+                the key owner must hold an active membership.
 
         Raises:
             AuthenticationError: unknown, revoked, or expired key.
+            PermissionDenied: missing required scopes or tenant membership.
         """
         key = APIKey.verify_key(api_key, app_secret=cls.get_app_secret())
         if key is None:
@@ -936,9 +1027,58 @@ class SurrealEngineAuth:
             )
             raise AuthenticationError("Invalid API key")
 
+        resolved_org_id: Optional[str] = None
+        if org_id is not None:
+            org = cls._resolve_org_sync(org_id)
+            resolved_org_id = security.canonical_record_id(org.id) if org else None
+            membership = (
+                cls.get_org_membership(org, user)
+                if (org is not None and org.is_active)
+                else None
+            )
+            if membership is None or not membership.is_active:
+                SecurityEvent.log_event(
+                    event_type="permission_denied",
+                    user_id=user.id,
+                    org_id=resolved_org_id,
+                    actor_type="user",
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                    details={
+                        "username": user.username,
+                        "api_key_id": key.key_id,
+                        "reason": "Key owner is not an active member of organization",
+                    },
+                )
+                raise PermissionDenied(
+                    "User is not an active member of this organization"
+                )
+
+        if required_scopes:
+            missing = security.missing_scopes(key.scopes or [], required_scopes)
+            if missing:
+                SecurityEvent.log_event(
+                    event_type="scope_denied",
+                    user_id=user.id,
+                    org_id=resolved_org_id,
+                    actor_type="user",
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                    details={
+                        "username": user.username,
+                        "api_key_id": key.key_id,
+                        "missing_scopes": missing,
+                    },
+                )
+                raise PermissionDenied(
+                    "API key missing required scope(s): " + ", ".join(missing)
+                )
+
         SecurityEvent.log_event(
             event_type="api_key_authentication_succeeded",
             user_id=user.id,
+            org_id=resolved_org_id,
+            actor_type="user",
             ip_address=ip_address,
             user_agent=user_agent,
             details={"username": user.username, "api_key_id": key.key_id},
@@ -951,6 +1091,9 @@ class SurrealEngineAuth:
         api_key: str,
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
+        *,
+        required_scopes: Optional[Sequence[str]] = None,
+        org_id: Optional[Any] = None,
     ) -> UserBuiltin:
         """Authenticate with an API key (async). See the sync variant."""
         key = await APIKey.verify_key_async(
@@ -981,9 +1124,58 @@ class SurrealEngineAuth:
             )
             raise AuthenticationError("Invalid API key")
 
+        resolved_org_id: Optional[str] = None
+        if org_id is not None:
+            org = await cls._resolve_org_async(org_id)
+            resolved_org_id = security.canonical_record_id(org.id) if org else None
+            membership = (
+                await cls.get_org_membership_async(org, user)
+                if (org is not None and org.is_active)
+                else None
+            )
+            if membership is None or not membership.is_active:
+                await SecurityEvent.log_event_async(
+                    event_type="permission_denied",
+                    user_id=user.id,
+                    org_id=resolved_org_id,
+                    actor_type="user",
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                    details={
+                        "username": user.username,
+                        "api_key_id": key.key_id,
+                        "reason": "Key owner is not an active member of organization",
+                    },
+                )
+                raise PermissionDenied(
+                    "User is not an active member of this organization"
+                )
+
+        if required_scopes:
+            missing = security.missing_scopes(key.scopes or [], required_scopes)
+            if missing:
+                await SecurityEvent.log_event_async(
+                    event_type="scope_denied",
+                    user_id=user.id,
+                    org_id=resolved_org_id,
+                    actor_type="user",
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                    details={
+                        "username": user.username,
+                        "api_key_id": key.key_id,
+                        "missing_scopes": missing,
+                    },
+                )
+                raise PermissionDenied(
+                    "API key missing required scope(s): " + ", ".join(missing)
+                )
+
         await SecurityEvent.log_event_async(
             event_type="api_key_authentication_succeeded",
             user_id=user.id,
+            org_id=resolved_org_id,
+            actor_type="user",
             ip_address=ip_address,
             user_agent=user_agent,
             details={"username": user.username, "api_key_id": key.key_id},
@@ -2100,6 +2292,1390 @@ class SurrealEngineAuth:
             details={"username": user.username, "email": user.email},
         )
         return user
+
+    # ------------------------------------------------------------------ #
+    # Organizations (multi-tenancy)
+    # ------------------------------------------------------------------ #
+
+    PROTECTED_ORG_FIELDS = frozenset({"id", "is_active", "created_at", "updated_at"})
+
+    @staticmethod
+    def _resolve_user_id(user: Any) -> Optional[str]:
+        if isinstance(user, UserBuiltin):
+            return security.canonical_record_id(user.id)
+        return security.canonical_record_id(user)
+
+    @classmethod
+    def _resolve_org_sync(cls, org: Any) -> Optional[Organization]:
+        """Resolve an :class:`Organization`, record ID, or slug (sync)."""
+        if org is None:
+            return None
+        if isinstance(org, Organization):
+            if org.id is None:
+                return org
+            fresh = Organization.objects.get_sync(id=org.id, allow_none=True)
+            return fresh if fresh is not None else org
+        canonical = security.canonical_record_id(org)
+        if canonical:
+            found = Organization.objects.get_sync(id=canonical, allow_none=True)
+            if found is not None:
+                return found
+        if isinstance(org, str):
+            return Organization.get_by_slug(org)
+        return None
+
+    @classmethod
+    async def _resolve_org_async(cls, org: Any) -> Optional[Organization]:
+        """Resolve an :class:`Organization`, record ID, or slug (async)."""
+        if org is None:
+            return None
+        if isinstance(org, Organization):
+            if org.id is None:
+                return org
+            fresh = await Organization.objects.get(id=org.id, allow_none=True)
+            return fresh if fresh is not None else org
+        canonical = security.canonical_record_id(org)
+        if canonical:
+            found = await Organization.objects.get(id=canonical, allow_none=True)
+            if found is not None:
+                return found
+        if isinstance(org, str):
+            return await Organization.get_by_slug_async(org)
+        return None
+
+    @classmethod
+    def _apply_org_updates(
+        cls, org: Organization, kwargs: Dict[str, Any]
+    ) -> List[str]:
+        offending = sorted(set(kwargs) & cls.PROTECTED_ORG_FIELDS)
+        if offending:
+            raise PermissionDenied(
+                "cannot set protected organization field(s): " + ", ".join(offending)
+            )
+        updated: List[str] = []
+        for key, value in kwargs.items():
+            if not hasattr(org, key):
+                continue
+            if key == "slug":
+                value = security.normalise_slug(value)
+            elif key == "name":
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError("organization name is required")
+                value = value.strip()
+            elif key == "verified_domains":
+                value = Organization.normalise_domains(value)
+            elif key == "allowed_auth_methods":
+                value = [
+                    s
+                    for s in (security.normalise_scope(v) for v in (value or ()))
+                    if s
+                ]
+            elif key in ("session_idle_ttl", "session_absolute_ttl"):
+                if value is not None:
+                    value = int(value)
+                    if value <= 0:
+                        raise ValueError(f"{key} must be positive")
+            setattr(org, key, value)
+            updated.append(key)
+        org.updated_at = _utcnow()
+        return updated
+
+    @classmethod
+    def create_organization(
+        cls,
+        slug: str,
+        name: str,
+        *,
+        verified_domains: Optional[Iterable[str]] = None,
+        require_mfa: bool = False,
+        session_idle_ttl: Optional[int] = None,
+        session_absolute_ttl: Optional[int] = None,
+        allowed_auth_methods: Optional[Iterable[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Organization:
+        """Create a new tenant organization (sync)."""
+        try:
+            org = Organization.create(
+                slug,
+                name,
+                verified_domains=verified_domains,
+                require_mfa=require_mfa,
+                session_idle_ttl=session_idle_ttl,
+                session_absolute_ttl=session_absolute_ttl,
+                allowed_auth_methods=allowed_auth_methods,
+                metadata=metadata,
+            )
+        except Exception as exc:
+            if _is_unique_violation(exc):
+                raise ValueError(f"organization slug {slug!r} already exists") from exc
+            raise
+        SecurityEvent.log_event(
+            event_type="org_created",
+            user_id=actor_user_id,
+            org_id=org.id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"slug": org.slug, "name": org.name},
+        )
+        return org
+
+    @classmethod
+    async def create_organization_async(
+        cls,
+        slug: str,
+        name: str,
+        *,
+        verified_domains: Optional[Iterable[str]] = None,
+        require_mfa: bool = False,
+        session_idle_ttl: Optional[int] = None,
+        session_absolute_ttl: Optional[int] = None,
+        allowed_auth_methods: Optional[Iterable[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Organization:
+        """Create a new tenant organization (async)."""
+        try:
+            org = await Organization.create_async(
+                slug,
+                name,
+                verified_domains=verified_domains,
+                require_mfa=require_mfa,
+                session_idle_ttl=session_idle_ttl,
+                session_absolute_ttl=session_absolute_ttl,
+                allowed_auth_methods=allowed_auth_methods,
+                metadata=metadata,
+            )
+        except Exception as exc:
+            if _is_unique_violation(exc):
+                raise ValueError(f"organization slug {slug!r} already exists") from exc
+            raise
+        await SecurityEvent.log_event_async(
+            event_type="org_created",
+            user_id=actor_user_id,
+            org_id=org.id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"slug": org.slug, "name": org.name},
+        )
+        return org
+
+    @classmethod
+    def get_organization(cls, org_id_or_slug: Any) -> Optional[Organization]:
+        """Look up an organization by record ID or slug (sync)."""
+        return cls._resolve_org_sync(org_id_or_slug)
+
+    @classmethod
+    async def get_organization_async(
+        cls, org_id_or_slug: Any
+    ) -> Optional[Organization]:
+        """Look up an organization by record ID or slug (async)."""
+        return await cls._resolve_org_async(org_id_or_slug)
+
+    @staticmethod
+    def get_organization_by_slug(slug: str) -> Optional[Organization]:
+        """Look up an organization by slug (sync)."""
+        return Organization.get_by_slug(slug)
+
+    @staticmethod
+    async def get_organization_by_slug_async(slug: str) -> Optional[Organization]:
+        """Look up an organization by slug (async)."""
+        return await Organization.get_by_slug_async(slug)
+
+    @staticmethod
+    def get_organization_by_domain(domain: str) -> Optional[Organization]:
+        """Look up an active organization by verified DNS domain (sync)."""
+        return Organization.get_by_domain(domain)
+
+    @staticmethod
+    async def get_organization_by_domain_async(
+        domain: str,
+    ) -> Optional[Organization]:
+        """Look up an active organization by verified DNS domain (async)."""
+        return await Organization.get_by_domain_async(domain)
+
+    @classmethod
+    def discover_organization_for_email(
+        cls, email: str
+    ) -> Optional[Organization]:
+        """Resolve the active organization for an email's domain (sync)."""
+        if not isinstance(email, str) or "@" not in email:
+            return None
+        domain = email.rsplit("@", 1)[1]
+        return cls.get_organization_by_domain(domain)
+
+    @classmethod
+    async def discover_organization_for_email_async(
+        cls, email: str
+    ) -> Optional[Organization]:
+        """Resolve the active organization for an email's domain (async)."""
+        if not isinstance(email, str) or "@" not in email:
+            return None
+        domain = email.rsplit("@", 1)[1]
+        return await cls.get_organization_by_domain_async(domain)
+
+    @classmethod
+    def update_organization(
+        cls,
+        org: Organization,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Organization:
+        """Update mutable organization settings/policy (sync)."""
+        updated_fields = cls._apply_org_updates(org, kwargs)
+        try:
+            org.save_sync()
+        except Exception as exc:
+            if _is_unique_violation(exc):
+                raise ValueError("organization slug already exists") from exc
+            raise
+        SecurityEvent.log_event(
+            event_type="org_updated",
+            user_id=actor_user_id,
+            org_id=org.id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"slug": org.slug, "updated_fields": updated_fields},
+        )
+        return org
+
+    @classmethod
+    async def update_organization_async(
+        cls,
+        org: Organization,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Organization:
+        """Update mutable organization settings/policy (async)."""
+        updated_fields = cls._apply_org_updates(org, kwargs)
+        try:
+            await org.save()
+        except Exception as exc:
+            if _is_unique_violation(exc):
+                raise ValueError("organization slug already exists") from exc
+            raise
+        await SecurityEvent.log_event_async(
+            event_type="org_updated",
+            user_id=actor_user_id,
+            org_id=org.id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"slug": org.slug, "updated_fields": updated_fields},
+        )
+        return org
+
+    @classmethod
+    def deactivate_organization(
+        cls,
+        org: Organization,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Organization:
+        """Deactivate an organization, blocking tenant-scoped access (sync)."""
+        org.is_active = False
+        org.updated_at = _utcnow()
+        org.save_sync()
+        SecurityEvent.log_event(
+            event_type="org_deactivated",
+            user_id=actor_user_id,
+            org_id=org.id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"slug": org.slug},
+        )
+        return org
+
+    @classmethod
+    async def deactivate_organization_async(
+        cls,
+        org: Organization,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Organization:
+        """Deactivate an organization, blocking tenant-scoped access (async)."""
+        org.is_active = False
+        org.updated_at = _utcnow()
+        await org.save()
+        await SecurityEvent.log_event_async(
+            event_type="org_deactivated",
+            user_id=actor_user_id,
+            org_id=org.id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"slug": org.slug},
+        )
+        return org
+
+    @classmethod
+    def activate_organization(
+        cls,
+        org: Organization,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Organization:
+        """Reactivate a deactivated organization (sync)."""
+        org.is_active = True
+        org.updated_at = _utcnow()
+        org.save_sync()
+        SecurityEvent.log_event(
+            event_type="org_activated",
+            user_id=actor_user_id,
+            org_id=org.id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"slug": org.slug},
+        )
+        return org
+
+    @classmethod
+    async def activate_organization_async(
+        cls,
+        org: Organization,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Organization:
+        """Reactivate a deactivated organization (async)."""
+        org.is_active = True
+        org.updated_at = _utcnow()
+        await org.save()
+        await SecurityEvent.log_event_async(
+            event_type="org_activated",
+            user_id=actor_user_id,
+            org_id=org.id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"slug": org.slug},
+        )
+        return org
+
+    @staticmethod
+    def list_organizations(*, active_only: bool = False) -> List[Organization]:
+        """List organizations (sync)."""
+        if active_only:
+            return list(Organization.objects.filter_sync(is_active=True).all_sync())
+        return list(Organization.objects.all_sync())
+
+    @staticmethod
+    async def list_organizations_async(
+        *, active_only: bool = False
+    ) -> List[Organization]:
+        """List organizations (async)."""
+        if active_only:
+            return list(await Organization.objects.filter(is_active=True).all())
+        return list(await Organization.objects.all())
+
+    # ------------------------------------------------------------------ #
+    # Roles
+    # ------------------------------------------------------------------ #
+
+    @classmethod
+    def create_role(
+        cls,
+        name: str,
+        permissions: Optional[Iterable[str]] = None,
+        *,
+        org_id: Optional[Any] = None,
+        description: Optional[str] = None,
+        is_system: bool = False,
+        metadata: Optional[Dict[str, Any]] = None,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Role:
+        """Create a global (``org_id=None``) or org-scoped role (sync)."""
+        resolved_org_id: Optional[str] = None
+        if org_id is not None:
+            org = cls._resolve_org_sync(org_id)
+            if org is None:
+                raise ValueError(f"organization not found: {org_id!r}")
+            resolved_org_id = security.canonical_record_id(org.id)
+        try:
+            role = Role.create(
+                name,
+                permissions,
+                org_id=resolved_org_id,
+                description=description,
+                is_system=is_system,
+                metadata=metadata,
+            )
+        except Exception as exc:
+            if _is_unique_violation(exc):
+                raise ValueError(
+                    f"role {name!r} already exists in this scope"
+                ) from exc
+            raise
+        SecurityEvent.log_event(
+            event_type="role_created",
+            user_id=actor_user_id,
+            org_id=resolved_org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"role": role.name, "permissions": role.permissions},
+        )
+        return role
+
+    @classmethod
+    async def create_role_async(
+        cls,
+        name: str,
+        permissions: Optional[Iterable[str]] = None,
+        *,
+        org_id: Optional[Any] = None,
+        description: Optional[str] = None,
+        is_system: bool = False,
+        metadata: Optional[Dict[str, Any]] = None,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Role:
+        """Create a global (``org_id=None``) or org-scoped role (async)."""
+        resolved_org_id: Optional[str] = None
+        if org_id is not None:
+            org = await cls._resolve_org_async(org_id)
+            if org is None:
+                raise ValueError(f"organization not found: {org_id!r}")
+            resolved_org_id = security.canonical_record_id(org.id)
+        try:
+            role = await Role.create_async(
+                name,
+                permissions,
+                org_id=resolved_org_id,
+                description=description,
+                is_system=is_system,
+                metadata=metadata,
+            )
+        except Exception as exc:
+            if _is_unique_violation(exc):
+                raise ValueError(
+                    f"role {name!r} already exists in this scope"
+                ) from exc
+            raise
+        await SecurityEvent.log_event_async(
+            event_type="role_created",
+            user_id=actor_user_id,
+            org_id=resolved_org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"role": role.name, "permissions": role.permissions},
+        )
+        return role
+
+    @classmethod
+    def get_role(cls, name: str, *, org_id: Optional[Any] = None) -> Optional[Role]:
+        """Look up a role by name in the global or given org scope (sync)."""
+        resolved_org_id: Optional[str] = None
+        if org_id is not None:
+            org = cls._resolve_org_sync(org_id)
+            if org is None:
+                return None
+            resolved_org_id = security.canonical_record_id(org.id)
+        try:
+            key = Role.build_scope_key(name, resolved_org_id)
+        except ValueError:
+            return None
+        return Role.objects.filter_sync(scope_key=key).first_sync()
+
+    @classmethod
+    async def get_role_async(
+        cls, name: str, *, org_id: Optional[Any] = None
+    ) -> Optional[Role]:
+        """Look up a role by name in the global or given org scope (async)."""
+        resolved_org_id: Optional[str] = None
+        if org_id is not None:
+            org = await cls._resolve_org_async(org_id)
+            if org is None:
+                return None
+            resolved_org_id = security.canonical_record_id(org.id)
+        try:
+            key = Role.build_scope_key(name, resolved_org_id)
+        except ValueError:
+            return None
+        return await Role.objects.filter(scope_key=key).first()
+
+    @staticmethod
+    def _apply_role_updates(
+        role: Role,
+        permissions: Optional[Iterable[str]],
+        description: Any,
+        metadata: Optional[Dict[str, Any]],
+    ) -> List[str]:
+        updated: List[str] = []
+        if permissions is not None:
+            seen = set()
+            clean: List[str] = []
+            for p in permissions:
+                norm = security.normalise_scope(p)
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    clean.append(norm)
+            role.permissions = clean
+            updated.append("permissions")
+        if description is not _UNSET:
+            role.description = description
+            updated.append("description")
+        if metadata is not None:
+            role.metadata = metadata
+            updated.append("metadata")
+        role.updated_at = _utcnow()
+        return updated
+
+    @classmethod
+    def update_role(
+        cls,
+        role: Role,
+        *,
+        permissions: Optional[Iterable[str]] = None,
+        description: Any = _UNSET,
+        metadata: Optional[Dict[str, Any]] = None,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Role:
+        """Update role permissions, description, or metadata (sync)."""
+        updated = cls._apply_role_updates(role, permissions, description, metadata)
+        role.save_sync()
+        SecurityEvent.log_event(
+            event_type="role_updated",
+            user_id=actor_user_id,
+            org_id=role.org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"role": role.name, "updated_fields": updated},
+        )
+        return role
+
+    @classmethod
+    async def update_role_async(
+        cls,
+        role: Role,
+        *,
+        permissions: Optional[Iterable[str]] = None,
+        description: Any = _UNSET,
+        metadata: Optional[Dict[str, Any]] = None,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Role:
+        """Update role permissions, description, or metadata (async)."""
+        updated = cls._apply_role_updates(role, permissions, description, metadata)
+        await role.save()
+        await SecurityEvent.log_event_async(
+            event_type="role_updated",
+            user_id=actor_user_id,
+            org_id=role.org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"role": role.name, "updated_fields": updated},
+        )
+        return role
+
+    @classmethod
+    def delete_role(
+        cls,
+        role: Role,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> bool:
+        """Delete a non-system role (sync)."""
+        if role.is_system:
+            raise PermissionDenied(f"cannot delete system role {role.name!r}")
+        role.delete_sync()
+        SecurityEvent.log_event(
+            event_type="role_deleted",
+            user_id=actor_user_id,
+            org_id=role.org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"role": role.name},
+        )
+        return True
+
+    @classmethod
+    async def delete_role_async(
+        cls,
+        role: Role,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> bool:
+        """Delete a non-system role (async)."""
+        if role.is_system:
+            raise PermissionDenied(f"cannot delete system role {role.name!r}")
+        await role.delete()
+        await SecurityEvent.log_event_async(
+            event_type="role_deleted",
+            user_id=actor_user_id,
+            org_id=role.org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"role": role.name},
+        )
+        return True
+
+    @staticmethod
+    def _filter_roles_for_org(
+        all_roles: List[Role], resolved_org_id: Optional[str], include_global: bool
+    ) -> List[Role]:
+        if resolved_org_id is None:
+            return [
+                r for r in all_roles if security.canonical_record_id(r.org_id) is None
+            ]
+        result: List[Role] = []
+        for role in all_roles:
+            role_org = security.canonical_record_id(role.org_id)
+            if role_org == resolved_org_id or (include_global and role_org is None):
+                result.append(role)
+        return result
+
+    @classmethod
+    def list_roles(
+        cls, *, org_id: Optional[Any] = None, include_global: bool = True
+    ) -> List[Role]:
+        """List global roles or roles visible to ``org_id`` (sync)."""
+        resolved_org_id: Optional[str] = None
+        if org_id is not None:
+            org = cls._resolve_org_sync(org_id)
+            if org is None:
+                return []
+            resolved_org_id = security.canonical_record_id(org.id)
+        return cls._filter_roles_for_org(
+            list(Role.objects.all_sync()), resolved_org_id, include_global
+        )
+
+    @classmethod
+    async def list_roles_async(
+        cls, *, org_id: Optional[Any] = None, include_global: bool = True
+    ) -> List[Role]:
+        """List global roles or roles visible to ``org_id`` (async)."""
+        resolved_org_id: Optional[str] = None
+        if org_id is not None:
+            org = await cls._resolve_org_async(org_id)
+            if org is None:
+                return []
+            resolved_org_id = security.canonical_record_id(org.id)
+        return cls._filter_roles_for_org(
+            list(await Role.objects.all()), resolved_org_id, include_global
+        )
+
+    # ------------------------------------------------------------------ #
+    # Organization memberships
+    # ------------------------------------------------------------------ #
+
+    @classmethod
+    def add_org_member(
+        cls,
+        org: Any,
+        user: Any,
+        *,
+        roles: Optional[Iterable[str]] = None,
+        permissions: Optional[Iterable[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> OrgMembership:
+        """Add ``user`` to ``org`` with optional roles and direct grants (sync)."""
+        resolved_org = cls._resolve_org_sync(org)
+        if resolved_org is None:
+            raise ValueError(f"organization not found: {org!r}")
+        user_id = cls._resolve_user_id(user)
+        if not user_id:
+            raise ValueError("user must be a persisted user or valid record ID")
+        try:
+            membership = OrgMembership.create(
+                resolved_org.id,
+                user_id,
+                roles=roles,
+                permissions=permissions,
+                metadata=metadata,
+            )
+        except Exception as exc:
+            if _is_unique_violation(exc):
+                raise ValueError(
+                    "user is already a member of this organization"
+                ) from exc
+            raise
+        SecurityEvent.log_event(
+            event_type="org_member_added",
+            user_id=user_id,
+            org_id=resolved_org.id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={
+                "roles": membership.roles,
+                "permissions": membership.permissions,
+                "actor_user_id": security.canonical_record_id(actor_user_id),
+            },
+        )
+        return membership
+
+    @classmethod
+    async def add_org_member_async(
+        cls,
+        org: Any,
+        user: Any,
+        *,
+        roles: Optional[Iterable[str]] = None,
+        permissions: Optional[Iterable[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> OrgMembership:
+        """Add ``user`` to ``org`` with optional roles and direct grants (async)."""
+        resolved_org = await cls._resolve_org_async(org)
+        if resolved_org is None:
+            raise ValueError(f"organization not found: {org!r}")
+        user_id = cls._resolve_user_id(user)
+        if not user_id:
+            raise ValueError("user must be a persisted user or valid record ID")
+        try:
+            membership = await OrgMembership.create_async(
+                resolved_org.id,
+                user_id,
+                roles=roles,
+                permissions=permissions,
+                metadata=metadata,
+            )
+        except Exception as exc:
+            if _is_unique_violation(exc):
+                raise ValueError(
+                    "user is already a member of this organization"
+                ) from exc
+            raise
+        await SecurityEvent.log_event_async(
+            event_type="org_member_added",
+            user_id=user_id,
+            org_id=resolved_org.id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={
+                "roles": membership.roles,
+                "permissions": membership.permissions,
+                "actor_user_id": security.canonical_record_id(actor_user_id),
+            },
+        )
+        return membership
+
+    @classmethod
+    def get_org_membership(cls, org: Any, user: Any) -> Optional[OrgMembership]:
+        """Look up a user's membership in ``org`` (sync)."""
+        resolved_org = cls._resolve_org_sync(org)
+        user_id = cls._resolve_user_id(user)
+        if resolved_org is None or not user_id:
+            return None
+        key = OrgMembership.build_membership_key(resolved_org.id, user_id)
+        return OrgMembership.objects.filter_sync(membership_key=key).first_sync()
+
+    @classmethod
+    async def get_org_membership_async(
+        cls, org: Any, user: Any
+    ) -> Optional[OrgMembership]:
+        """Look up a user's membership in ``org`` (async)."""
+        resolved_org = await cls._resolve_org_async(org)
+        user_id = cls._resolve_user_id(user)
+        if resolved_org is None or not user_id:
+            return None
+        key = OrgMembership.build_membership_key(resolved_org.id, user_id)
+        return await OrgMembership.objects.filter(membership_key=key).first()
+
+    @staticmethod
+    def _apply_membership_updates(
+        membership: OrgMembership,
+        roles: Optional[Iterable[str]],
+        permissions: Optional[Iterable[str]],
+        is_active: Optional[bool],
+        metadata: Optional[Dict[str, Any]],
+    ) -> List[str]:
+        updated: List[str] = []
+        if roles is not None:
+            seen = set()
+            clean: List[str] = []
+            for r in roles:
+                norm = security.normalise_scope(r)
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    clean.append(norm)
+            membership.roles = clean
+            updated.append("roles")
+        if permissions is not None:
+            seen = set()
+            clean_p: List[str] = []
+            for p in permissions:
+                norm = security.normalise_scope(p)
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    clean_p.append(norm)
+            membership.permissions = clean_p
+            updated.append("permissions")
+        if is_active is not None:
+            membership.is_active = bool(is_active)
+            updated.append("is_active")
+        if metadata is not None:
+            membership.metadata = metadata
+            updated.append("metadata")
+        membership.updated_at = _utcnow()
+        return updated
+
+    @classmethod
+    def update_org_member(
+        cls,
+        org: Any,
+        user: Any,
+        *,
+        roles: Optional[Iterable[str]] = None,
+        permissions: Optional[Iterable[str]] = None,
+        is_active: Optional[bool] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> OrgMembership:
+        """Update a user's membership in ``org`` (sync)."""
+        membership = cls.get_org_membership(org, user)
+        if membership is None:
+            raise ValueError("membership not found")
+        updated = cls._apply_membership_updates(
+            membership, roles, permissions, is_active, metadata
+        )
+        membership.save_sync()
+        SecurityEvent.log_event(
+            event_type="org_member_updated",
+            user_id=membership.user_id,
+            org_id=membership.org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"updated_fields": updated},
+        )
+        return membership
+
+    @classmethod
+    async def update_org_member_async(
+        cls,
+        org: Any,
+        user: Any,
+        *,
+        roles: Optional[Iterable[str]] = None,
+        permissions: Optional[Iterable[str]] = None,
+        is_active: Optional[bool] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> OrgMembership:
+        """Update a user's membership in ``org`` (async)."""
+        membership = await cls.get_org_membership_async(org, user)
+        if membership is None:
+            raise ValueError("membership not found")
+        updated = cls._apply_membership_updates(
+            membership, roles, permissions, is_active, metadata
+        )
+        await membership.save()
+        await SecurityEvent.log_event_async(
+            event_type="org_member_updated",
+            user_id=membership.user_id,
+            org_id=membership.org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"updated_fields": updated},
+        )
+        return membership
+
+    @classmethod
+    def assign_role(
+        cls,
+        org: Any,
+        user: Any,
+        role_name: str,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> OrgMembership:
+        """Grant ``role_name`` to ``user`` within ``org`` (sync)."""
+        clean_role = security.normalise_scope(role_name)
+        if not clean_role:
+            raise ValueError("role_name must not be empty")
+        membership = cls.get_org_membership(org, user)
+        if membership is None:
+            raise ValueError("membership not found")
+        roles = list(membership.roles or [])
+        if clean_role not in roles:
+            roles.append(clean_role)
+            membership.roles = roles
+            membership.updated_at = _utcnow()
+            membership.save_sync()
+        SecurityEvent.log_event(
+            event_type="role_assigned",
+            user_id=membership.user_id,
+            org_id=membership.org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"role": clean_role},
+        )
+        return membership
+
+    @classmethod
+    async def assign_role_async(
+        cls,
+        org: Any,
+        user: Any,
+        role_name: str,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> OrgMembership:
+        """Grant ``role_name`` to ``user`` within ``org`` (async)."""
+        clean_role = security.normalise_scope(role_name)
+        if not clean_role:
+            raise ValueError("role_name must not be empty")
+        membership = await cls.get_org_membership_async(org, user)
+        if membership is None:
+            raise ValueError("membership not found")
+        roles = list(membership.roles or [])
+        if clean_role not in roles:
+            roles.append(clean_role)
+            membership.roles = roles
+            membership.updated_at = _utcnow()
+            await membership.save()
+        await SecurityEvent.log_event_async(
+            event_type="role_assigned",
+            user_id=membership.user_id,
+            org_id=membership.org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"role": clean_role},
+        )
+        return membership
+
+    @classmethod
+    def revoke_role(
+        cls,
+        org: Any,
+        user: Any,
+        role_name: str,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> OrgMembership:
+        """Revoke ``role_name`` from ``user`` within ``org`` (sync)."""
+        clean_role = security.normalise_scope(role_name)
+        membership = cls.get_org_membership(org, user)
+        if membership is None:
+            raise ValueError("membership not found")
+        roles = [r for r in (membership.roles or []) if r != clean_role]
+        membership.roles = roles
+        membership.updated_at = _utcnow()
+        membership.save_sync()
+        SecurityEvent.log_event(
+            event_type="role_revoked",
+            user_id=membership.user_id,
+            org_id=membership.org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"role": clean_role},
+        )
+        return membership
+
+    @classmethod
+    async def revoke_role_async(
+        cls,
+        org: Any,
+        user: Any,
+        role_name: str,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> OrgMembership:
+        """Revoke ``role_name`` from ``user`` within ``org`` (async)."""
+        clean_role = security.normalise_scope(role_name)
+        membership = await cls.get_org_membership_async(org, user)
+        if membership is None:
+            raise ValueError("membership not found")
+        roles = [r for r in (membership.roles or []) if r != clean_role]
+        membership.roles = roles
+        membership.updated_at = _utcnow()
+        await membership.save()
+        await SecurityEvent.log_event_async(
+            event_type="role_revoked",
+            user_id=membership.user_id,
+            org_id=membership.org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"role": clean_role},
+        )
+        return membership
+
+    @classmethod
+    def remove_org_member(
+        cls,
+        org: Any,
+        user: Any,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> bool:
+        """Remove ``user``'s membership from ``org`` (sync)."""
+        membership = cls.get_org_membership(org, user)
+        if membership is None:
+            return False
+        user_id = membership.user_id
+        org_id = membership.org_id
+        membership.delete_sync()
+        SecurityEvent.log_event(
+            event_type="org_member_removed",
+            user_id=user_id,
+            org_id=org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"actor_user_id": security.canonical_record_id(actor_user_id)},
+        )
+        return True
+
+    @classmethod
+    async def remove_org_member_async(
+        cls,
+        org: Any,
+        user: Any,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> bool:
+        """Remove ``user``'s membership from ``org`` (async)."""
+        membership = await cls.get_org_membership_async(org, user)
+        if membership is None:
+            return False
+        user_id = membership.user_id
+        org_id = membership.org_id
+        await membership.delete()
+        await SecurityEvent.log_event_async(
+            event_type="org_member_removed",
+            user_id=user_id,
+            org_id=org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"actor_user_id": security.canonical_record_id(actor_user_id)},
+        )
+        return True
+
+    @classmethod
+    def list_org_members(
+        cls, org: Any, *, active_only: bool = True
+    ) -> List[OrgMembership]:
+        """List memberships belonging to ``org`` (sync)."""
+        resolved_org = cls._resolve_org_sync(org)
+        if resolved_org is None:
+            return []
+        members = list(
+            OrgMembership.objects.filter_sync(org_id=resolved_org.id).all_sync()
+        )
+        return [m for m in members if m.is_active] if active_only else members
+
+    @classmethod
+    async def list_org_members_async(
+        cls, org: Any, *, active_only: bool = True
+    ) -> List[OrgMembership]:
+        """List memberships belonging to ``org`` (async)."""
+        resolved_org = await cls._resolve_org_async(org)
+        if resolved_org is None:
+            return []
+        members = list(
+            await OrgMembership.objects.filter(org_id=resolved_org.id).all()
+        )
+        return [m for m in members if m.is_active] if active_only else members
+
+    @classmethod
+    def list_user_organizations(
+        cls, user: Any, *, active_only: bool = True
+    ) -> List[Organization]:
+        """List organizations that ``user`` belongs to (sync)."""
+        user_id = cls._resolve_user_id(user)
+        if not user_id:
+            return []
+        memberships = list(
+            OrgMembership.objects.filter_sync(user_id=user_id).all_sync()
+        )
+        orgs: List[Organization] = []
+        for m in memberships:
+            if active_only and not m.is_active:
+                continue
+            org = Organization.objects.get_sync(id=m.org_id, allow_none=True)
+            if org is not None and (not active_only or org.is_active):
+                orgs.append(org)
+        return orgs
+
+    @classmethod
+    async def list_user_organizations_async(
+        cls, user: Any, *, active_only: bool = True
+    ) -> List[Organization]:
+        """List organizations that ``user`` belongs to (async)."""
+        user_id = cls._resolve_user_id(user)
+        if not user_id:
+            return []
+        memberships = list(
+            await OrgMembership.objects.filter(user_id=user_id).all()
+        )
+        orgs: List[Organization] = []
+        for m in memberships:
+            if active_only and not m.is_active:
+                continue
+            org = await Organization.objects.get(id=m.org_id, allow_none=True)
+            if org is not None and (not active_only or org.is_active):
+                orgs.append(org)
+        return orgs
+
+    # ------------------------------------------------------------------ #
+    # Authorization & permission enforcement
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _collect_permissions(
+        direct_permissions: Optional[Iterable[str]], roles: Iterable[Role]
+    ) -> List[str]:
+        seen = set()
+        collected: List[str] = []
+        for perm in direct_permissions or ():
+            norm = security.normalise_scope(perm)
+            if norm and norm not in seen:
+                seen.add(norm)
+                collected.append(norm)
+        for role in roles:
+            for perm in role.permissions or ():
+                norm = security.normalise_scope(perm)
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    collected.append(norm)
+        return collected
+
+    @classmethod
+    def get_user_permissions(
+        cls,
+        user: UserBuiltin,
+        *,
+        org_id: Optional[Any] = None,
+        allow_global_admin: bool = False,
+    ) -> List[str]:
+        """Resolve effective permissions for ``user`` (sync).
+
+        * Inactive users always receive ``[]``.
+        * When ``org_id is None``, global ``user.is_admin`` grants ``["*"]``.
+        * When ``org_id`` is supplied, resolution is strictly tenant-isolated:
+          the organization must be active, the user must hold an active
+          :class:`OrgMembership` in that organization, and role names resolve
+          only against that organization's roles (with fallback to global
+          roles where ``Role.org_id`` is ``None``). Global ``is_admin`` does
+          not bypass tenant isolation unless ``allow_global_admin=True``.
+        """
+        if user is None or not user.is_active:
+            return []
+        if org_id is None:
+            return ["*"] if user.is_admin else []
+
+        org = cls._resolve_org_sync(org_id)
+        if org is None or not org.is_active:
+            return []
+        if allow_global_admin and user.is_admin:
+            return ["*"]
+
+        membership = cls.get_org_membership(org, user)
+        if membership is None or not membership.is_active:
+            return []
+
+        resolved_roles: List[Role] = []
+        for role_name in membership.roles or []:
+            role = cls.get_role(role_name, org_id=org.id)
+            if role is None:
+                role = cls.get_role(role_name, org_id=None)
+            if role is not None:
+                resolved_roles.append(role)
+        return cls._collect_permissions(membership.permissions, resolved_roles)
+
+    @classmethod
+    async def get_user_permissions_async(
+        cls,
+        user: UserBuiltin,
+        *,
+        org_id: Optional[Any] = None,
+        allow_global_admin: bool = False,
+    ) -> List[str]:
+        """Resolve effective permissions for ``user`` (async)."""
+        if user is None or not user.is_active:
+            return []
+        if org_id is None:
+            return ["*"] if user.is_admin else []
+
+        org = await cls._resolve_org_async(org_id)
+        if org is None or not org.is_active:
+            return []
+        if allow_global_admin and user.is_admin:
+            return ["*"]
+
+        membership = await cls.get_org_membership_async(org, user)
+        if membership is None or not membership.is_active:
+            return []
+
+        resolved_roles: List[Role] = []
+        for role_name in membership.roles or []:
+            role = await cls.get_role_async(role_name, org_id=org.id)
+            if role is None:
+                role = await cls.get_role_async(role_name, org_id=None)
+            if role is not None:
+                resolved_roles.append(role)
+        return cls._collect_permissions(membership.permissions, resolved_roles)
+
+    @classmethod
+    def has_permission(
+        cls,
+        user: UserBuiltin,
+        permission: str,
+        *,
+        org_id: Optional[Any] = None,
+        allow_global_admin: bool = False,
+    ) -> bool:
+        """True when ``user`` holds ``permission`` in the given context (sync)."""
+        perms = cls.get_user_permissions(
+            user, org_id=org_id, allow_global_admin=allow_global_admin
+        )
+        return security.has_permission(perms, permission)
+
+    @classmethod
+    async def has_permission_async(
+        cls,
+        user: UserBuiltin,
+        permission: str,
+        *,
+        org_id: Optional[Any] = None,
+        allow_global_admin: bool = False,
+    ) -> bool:
+        """True when ``user`` holds ``permission`` in the given context (async)."""
+        perms = await cls.get_user_permissions_async(
+            user, org_id=org_id, allow_global_admin=allow_global_admin
+        )
+        return security.has_permission(perms, permission)
+
+    @classmethod
+    def require_permission(
+        cls,
+        user: UserBuiltin,
+        permission: str,
+        *,
+        org_id: Optional[Any] = None,
+        allow_global_admin: bool = False,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> None:
+        """Assert that ``user`` holds ``permission``, else audit and raise (sync).
+
+        Raises:
+            PermissionDenied: when the permission is not granted.
+        """
+        if cls.has_permission(
+            user,
+            permission,
+            org_id=org_id,
+            allow_global_admin=allow_global_admin,
+        ):
+            return
+        resolved_org = cls._resolve_org_sync(org_id) if org_id is not None else None
+        SecurityEvent.log_event(
+            event_type="permission_denied",
+            user_id=user.id if user is not None else None,
+            org_id=resolved_org.id if resolved_org is not None else None,
+            actor_type="user",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={
+                "username": getattr(user, "username", None),
+                "permission": permission,
+            },
+        )
+        raise PermissionDenied(f"Missing required permission: {permission}")
+
+    @classmethod
+    async def require_permission_async(
+        cls,
+        user: UserBuiltin,
+        permission: str,
+        *,
+        org_id: Optional[Any] = None,
+        allow_global_admin: bool = False,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> None:
+        """Assert that ``user`` holds ``permission``, else audit and raise (async)."""
+        if await cls.has_permission_async(
+            user,
+            permission,
+            org_id=org_id,
+            allow_global_admin=allow_global_admin,
+        ):
+            return
+        resolved_org = (
+            await cls._resolve_org_async(org_id) if org_id is not None else None
+        )
+        await SecurityEvent.log_event_async(
+            event_type="permission_denied",
+            user_id=user.id if user is not None else None,
+            org_id=resolved_org.id if resolved_org is not None else None,
+            actor_type="user",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={
+                "username": getattr(user, "username", None),
+                "permission": permission,
+            },
+        )
+        raise PermissionDenied(f"Missing required permission: {permission}")
 
 
 #: Failure counters for identifiers with no user record, keyed by fingerprint.

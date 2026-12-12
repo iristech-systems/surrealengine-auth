@@ -34,7 +34,16 @@ success. See :mod:`surrealengine_auth.service` for the full surface and
 CHANGELOG.md for the 0.1.x migration notes.
 """
 
-from .models import APIKey, SecurityEvent, TOTPManager, User, UserBuiltin
+from .models import (
+    APIKey,
+    Organization,
+    OrgMembership,
+    Role,
+    SecurityEvent,
+    TOTPManager,
+    User,
+    UserBuiltin,
+)
 from .service import (
     AuthenticationError,
     LockoutError,
@@ -50,7 +59,10 @@ __all__ = [
     "AuthenticationError",
     "EmailService",
     "LockoutError",
+    "OrgMembership",
+    "Organization",
     "PermissionDenied",
+    "Role",
     "SecurityEvent",
     "SurrealEngineAuth",
     "SurrealEngineLogger",

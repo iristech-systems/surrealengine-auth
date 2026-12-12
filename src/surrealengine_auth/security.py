@@ -29,6 +29,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -60,6 +61,16 @@ __all__ = [
     "canonical_record_id",
     "redact",
     "SENSITIVE_FIELD_NAMES",
+    "normalise_scope",
+    "permission_matches",
+    "has_permission",
+    "has_all_permissions",
+    "has_any_permission",
+    "scope_matches",
+    "has_scopes",
+    "missing_scopes",
+    "normalise_slug",
+    "normalise_domain",
 ]
 
 # --------------------------------------------------------------------------- #
@@ -596,3 +607,148 @@ def fingerprint(value: Optional[str], *, length: int = 8) -> Optional[str]:
     if not value or not isinstance(value, str):
         return None
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:length]
+
+
+# --------------------------------------------------------------------------- #
+# Permissions, scopes, slugs, and domains (pure helpers)
+# --------------------------------------------------------------------------- #
+
+_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def normalise_slug(slug: str) -> str:
+    """Validate and normalise an organization slug to lowercase ASCII.
+
+    Slugs must be 1–63 characters of ``[a-z0-9-]`` and cannot start or end
+    with a hyphen.
+    """
+    if not isinstance(slug, str):
+        raise ValueError("slug must be a string")
+    cleaned = slug.strip().lower()
+    if not _SLUG_RE.match(cleaned):
+        raise ValueError(
+            f"invalid organization slug {slug!r}; expected lowercase "
+            "alphanumeric characters and internal hyphens (1-63 chars)"
+        )
+    return cleaned
+
+
+def normalise_domain(domain: str) -> str:
+    """Validate and normalise a DNS domain name for tenant discovery."""
+    if not isinstance(domain, str):
+        raise ValueError("domain must be a string")
+    cleaned = domain.strip().lower().rstrip(".")
+    if not cleaned or len(cleaned) > 253 or "." not in cleaned:
+        raise ValueError(f"invalid domain {domain!r}")
+    labels = cleaned.split(".")
+    if any(not _DOMAIN_LABEL_RE.match(label) for label in labels):
+        raise ValueError(f"invalid domain {domain!r}")
+    return cleaned
+
+
+def normalise_scope(value: Any) -> str:
+    """Normalise a permission or scope token; returns ``""`` if invalid."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return ""
+    parts = cleaned.split(":")
+    if any(not part for part in parts):
+        return ""
+    return cleaned
+
+
+def permission_matches(granted: str, required: str) -> bool:
+    """Return True when ``granted`` satisfies ``required``.
+
+    Supports colon-delimited hierarchical permissions and plain scopes:
+
+    * ``"*"`` matches any valid required permission.
+    * A trailing ``"*"`` segment (e.g. ``"cms:*"`` or ``"cms:posts:*"``)
+      matches one or more segments under that prefix on segment boundaries
+      (so ``"cms:*"`` matches ``"cms:read"`` and ``"cms:posts:write"``,
+      but NOT ``"cms_admin:read"``).
+    * An interior ``"*"`` segment (e.g. ``"cms:*:read"``) matches any single
+      segment in that position.
+    * Exact strings match verbatim (``"read"`` matches ``"read"``).
+    """
+    g = normalise_scope(granted)
+    r = normalise_scope(required)
+    if not g or not r:
+        return False
+    if g == "*":
+        return True
+    if g == r:
+        return True
+
+    g_parts = g.split(":")
+    r_parts = r.split(":")
+
+    for idx, g_seg in enumerate(g_parts):
+        if g_seg == "*":
+            # Trailing wildcard matches one or more remaining segments.
+            if idx == len(g_parts) - 1:
+                return len(r_parts) > idx
+            # Interior wildcard matches a single segment.
+            if idx >= len(r_parts):
+                return False
+            continue
+        if idx >= len(r_parts) or g_seg != r_parts[idx]:
+            return False
+
+    return len(g_parts) == len(r_parts)
+
+
+def has_permission(granted: Optional[Iterable[str]], required: str) -> bool:
+    """Return True when any entry in ``granted`` satisfies ``required``."""
+    if not granted:
+        return False
+    return any(permission_matches(item, required) for item in granted)
+
+
+def has_all_permissions(
+    granted: Optional[Iterable[str]], required: Optional[Iterable[str]]
+) -> bool:
+    """Return True when every permission in ``required`` is satisfied."""
+    req_list = list(required or ())
+    if not req_list:
+        return True
+    granted_list = list(granted or ())
+    return all(has_permission(granted_list, perm) for perm in req_list)
+
+
+def has_any_permission(
+    granted: Optional[Iterable[str]], required: Optional[Iterable[str]]
+) -> bool:
+    """Return True when at least one permission in ``required`` is satisfied."""
+    req_list = list(required or ())
+    if not req_list:
+        return False
+    granted_list = list(granted or ())
+    return any(has_permission(granted_list, perm) for perm in req_list)
+
+
+def scope_matches(granted: str, required: str) -> bool:
+    """Return True when granted API/OAuth scope satisfies ``required``."""
+    return permission_matches(granted, required)
+
+
+def has_scopes(
+    granted: Optional[Iterable[str]], required: Optional[Iterable[str]]
+) -> bool:
+    """Return True when ``granted`` satisfies all ``required`` scopes."""
+    return has_all_permissions(granted, required)
+
+
+def missing_scopes(
+    granted: Optional[Iterable[str]], required: Optional[Iterable[str]]
+) -> List[str]:
+    """Return required scopes/permissions not satisfied by ``granted``."""
+    granted_list = list(granted or ())
+    return [
+        scope
+        for scope in (required or ())
+        if not has_permission(granted_list, scope)
+    ]

@@ -28,7 +28,7 @@ import base64
 import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import pyotp
 import qrcode
@@ -51,7 +51,16 @@ from surrealengine.exceptions import DoesNotExist
 from . import security
 from .security import TokenError
 
-__all__ = ["UserBuiltin", "User", "APIKey", "SecurityEvent", "TOTPManager"]
+__all__ = [
+    "UserBuiltin",
+    "User",
+    "APIKey",
+    "SecurityEvent",
+    "TOTPManager",
+    "Organization",
+    "Role",
+    "OrgMembership",
+]
 
 #: TOTP validity window in 30-second steps. 1 accepts the adjacent steps to
 #: tolerate clock drift between server and authenticator.
@@ -1045,8 +1054,12 @@ class APIKey(Document):
         await self.save()
 
     def has_scope(self, scope: str) -> bool:
-        """True when the key carries ``scope``."""
-        return scope in (self.scopes or [])
+        """True when the key carries ``scope`` (supports wildcard matching)."""
+        return security.has_permission(self.scopes or [], scope)
+
+    def has_scopes(self, required_scopes: Iterable[str]) -> bool:
+        """True when the key satisfies every scope in ``required_scopes``."""
+        return security.has_scopes(self.scopes or [], required_scopes)
 
     @property
     def is_expired(self) -> bool:
@@ -1060,6 +1073,13 @@ class SecurityEvent(Document):
     Event types are a fixed vocabulary so that queries and dashboards can
     rely on them. New types must be added to :attr:`EVENT_TYPES`.
     """
+
+    ACTOR_TYPES = [
+        "user",
+        "service_account",
+        "oauth_client",
+        "system",
+    ]
 
     EVENT_TYPES = [
         "login_success", "login_failed", "logout", "password_changed",
@@ -1076,6 +1096,12 @@ class SecurityEvent(Document):
         "passwordless_login_succeeded", "passwordless_login_failed",
         "two_factor_authentication_succeeded", "two_factor_authentication_failed",
         "account_locked",
+        # Tenancy, RBAC & authorization (v0.3.0)
+        "org_created", "org_updated", "org_deactivated", "org_activated",
+        "org_member_added", "org_member_updated", "org_member_removed",
+        "role_created", "role_updated", "role_deleted",
+        "role_assigned", "role_revoked",
+        "permission_denied", "scope_denied",
     ]
 
     event_type = ChoiceField(choices=EVENT_TYPES, required=True, indexed=True)
@@ -1090,12 +1116,39 @@ class SecurityEvent(Document):
     # does not enforce referential integrity, so events survive deletion of
     # the user, which is the behaviour an audit log wants.
     user_id = RecordIDField(indexed=True)
+    #: Optional tenant scope for multi-tenant audit filtering (nullable for v0.2.x rows).
+    org_id = RecordIDField(indexed=True)
+    #: Optional actor classification (nullable for v0.2.x rows).
+    actor_type = ChoiceField(choices=ACTOR_TYPES, indexed=True)
     ip_address = IPAddressField()
     user_agent = StringField()
     details = DictField()
 
     class Meta:
         collection = "security_event"
+
+    @classmethod
+    def _build_event(
+        cls,
+        event_type: str,
+        user_id: Optional[Any],
+        ip_address: Optional[str],
+        user_agent: Optional[str],
+        details: Optional[Dict[str, Any]],
+        org_id: Optional[Any],
+        actor_type: Optional[str],
+    ) -> "SecurityEvent":
+        resolved_actor = actor_type if actor_type in cls.ACTOR_TYPES else None
+        return cls(
+            event_type=event_type,
+            timestamp=_utcnow(),
+            user_id=security.canonical_record_id(user_id),
+            org_id=security.canonical_record_id(org_id),
+            actor_type=resolved_actor,
+            ip_address=security.safe_ip_address(ip_address),
+            user_agent=(user_agent or None),
+            details=security.redact(details or {}),
+        )
 
     @classmethod
     def log_event(
@@ -1106,6 +1159,9 @@ class SecurityEvent(Document):
         user_agent: Optional[str] = None,
         details: Optional[Dict[str, Any]] = None,
         connection: Any = None,
+        *,
+        org_id: Optional[Any] = None,
+        actor_type: Optional[str] = None,
     ) -> "SecurityEvent":
         """Record an audit event (sync).
 
@@ -1117,13 +1173,14 @@ class SecurityEvent(Document):
         from .logger import get_logger
 
         logger = get_logger()
-        event = cls(
+        event = cls._build_event(
             event_type=event_type,
-            timestamp=_utcnow(),
-            user_id=security.canonical_record_id(user_id),
-            ip_address=security.safe_ip_address(ip_address),
-            user_agent=(user_agent or None),
-            details=security.redact(details or {}),
+            user_id=user_id,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details=details,
+            org_id=org_id,
+            actor_type=actor_type,
         )
         try:
             event.save_sync(connection=connection)
@@ -1132,6 +1189,8 @@ class SecurityEvent(Document):
                 {
                     "event_type": event_type,
                     "user_id": event.user_id,
+                    "org_id": event.org_id,
+                    "actor_type": event.actor_type,
                     "ip_address": event.ip_address,
                 },
             )
@@ -1148,18 +1207,22 @@ class SecurityEvent(Document):
         user_agent: Optional[str] = None,
         details: Optional[Dict[str, Any]] = None,
         connection: Any = None,
+        *,
+        org_id: Optional[Any] = None,
+        actor_type: Optional[str] = None,
     ) -> "SecurityEvent":
         """Record an audit event (async). See :meth:`log_event`."""
         from .logger import get_logger
 
         logger = get_logger()
-        event = cls(
+        event = cls._build_event(
             event_type=event_type,
-            timestamp=_utcnow(),
-            user_id=security.canonical_record_id(user_id),
-            ip_address=security.safe_ip_address(ip_address),
-            user_agent=(user_agent or None),
-            details=security.redact(details or {}),
+            user_id=user_id,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details=details,
+            org_id=org_id,
+            actor_type=actor_type,
         )
         try:
             await event.save(connection=connection)
@@ -1168,6 +1231,8 @@ class SecurityEvent(Document):
                 {
                     "event_type": event_type,
                     "user_id": event.user_id,
+                    "org_id": event.org_id,
+                    "actor_type": event.actor_type,
                     "ip_address": event.ip_address,
                 },
             )
@@ -1242,3 +1307,399 @@ class TOTPManager:
     def generate_recovery_codes(count: int = 10) -> List[str]:
         """Generate ``count`` single-use recovery codes."""
         return [security.generate_recovery_code() for _ in range(count)]
+
+
+# --------------------------------------------------------------------------- #
+# Multi-tenancy & RBAC models (v0.3.0)
+# --------------------------------------------------------------------------- #
+
+
+def _dedupe_clean_strings(values: Optional[Iterable[str]]) -> List[str]:
+    """Return unique, non-empty stripped strings preserving order."""
+    seen = set()
+    result: List[str] = []
+    for item in values or ():
+        cleaned = security.normalise_scope(item)
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    return result
+
+
+class Organization(Document):
+    """A tenant boundary with verified domains and per-tenant auth policy.
+
+    Multi-tenancy is opt-in: single-tenant applications never need to create an
+    ``Organization`` record.
+    """
+
+    slug = StringField(required=True, indexed=True, unique=True)
+    name = StringField(required=True)
+    is_active = BooleanField(default=True, indexed=True)
+
+    #: Lowercase verified DNS domains used for email-domain tenant/IdP discovery.
+    verified_domains = ListField(StringField(), default=list)
+
+    #: Per-tenant authentication & session policy overrides.
+    require_mfa = BooleanField(default=False)
+    session_idle_ttl = IntField()
+    session_absolute_ttl = IntField()
+    allowed_auth_methods = ListField(StringField(), default=list)
+
+    metadata = DictField(default=dict)
+    created_at = DateTimeField(default=_utcnow)
+    updated_at = DateTimeField(default=_utcnow)
+
+    class Meta:
+        collection = "organizations"
+
+    @staticmethod
+    def normalise_domains(domains: Optional[Iterable[str]]) -> List[str]:
+        seen = set()
+        result: List[str] = []
+        for domain in domains or ():
+            norm = security.normalise_domain(domain)
+            if norm not in seen:
+                seen.add(norm)
+                result.append(norm)
+        return result
+
+    @classmethod
+    def _build(
+        cls,
+        slug: str,
+        name: str,
+        *,
+        verified_domains: Optional[Iterable[str]] = None,
+        require_mfa: bool = False,
+        session_idle_ttl: Optional[int] = None,
+        session_absolute_ttl: Optional[int] = None,
+        allowed_auth_methods: Optional[Iterable[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> "Organization":
+        if not name or not isinstance(name, str) or not name.strip():
+            raise ValueError("organization name is required")
+        if session_idle_ttl is not None and int(session_idle_ttl) <= 0:
+            raise ValueError("session_idle_ttl must be positive")
+        if session_absolute_ttl is not None and int(session_absolute_ttl) <= 0:
+            raise ValueError("session_absolute_ttl must be positive")
+        return cls(
+            slug=security.normalise_slug(slug),
+            name=name.strip(),
+            is_active=True,
+            verified_domains=cls.normalise_domains(verified_domains),
+            require_mfa=bool(require_mfa),
+            session_idle_ttl=(
+                int(session_idle_ttl) if session_idle_ttl is not None else None
+            ),
+            session_absolute_ttl=(
+                int(session_absolute_ttl)
+                if session_absolute_ttl is not None
+                else None
+            ),
+            allowed_auth_methods=_dedupe_clean_strings(allowed_auth_methods),
+            metadata=metadata or {},
+        )
+
+    @classmethod
+    def create(
+        cls,
+        slug: str,
+        name: str,
+        *,
+        verified_domains: Optional[Iterable[str]] = None,
+        require_mfa: bool = False,
+        session_idle_ttl: Optional[int] = None,
+        session_absolute_ttl: Optional[int] = None,
+        allowed_auth_methods: Optional[Iterable[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> "Organization":
+        """Create and persist an organization (sync)."""
+        org = cls._build(
+            slug,
+            name,
+            verified_domains=verified_domains,
+            require_mfa=require_mfa,
+            session_idle_ttl=session_idle_ttl,
+            session_absolute_ttl=session_absolute_ttl,
+            allowed_auth_methods=allowed_auth_methods,
+            metadata=metadata,
+        )
+        org.save_sync()
+        return org
+
+    @classmethod
+    async def create_async(
+        cls,
+        slug: str,
+        name: str,
+        *,
+        verified_domains: Optional[Iterable[str]] = None,
+        require_mfa: bool = False,
+        session_idle_ttl: Optional[int] = None,
+        session_absolute_ttl: Optional[int] = None,
+        allowed_auth_methods: Optional[Iterable[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> "Organization":
+        """Create and persist an organization (async)."""
+        org = cls._build(
+            slug,
+            name,
+            verified_domains=verified_domains,
+            require_mfa=require_mfa,
+            session_idle_ttl=session_idle_ttl,
+            session_absolute_ttl=session_absolute_ttl,
+            allowed_auth_methods=allowed_auth_methods,
+            metadata=metadata,
+        )
+        await org.save()
+        return org
+
+    @classmethod
+    def get_by_slug(cls, slug: str) -> Optional["Organization"]:
+        """Look up an organization by slug (sync)."""
+        try:
+            norm = security.normalise_slug(slug)
+        except ValueError:
+            return None
+        return cls.objects.filter_sync(slug=norm).first_sync()
+
+    @classmethod
+    async def get_by_slug_async(cls, slug: str) -> Optional["Organization"]:
+        """Look up an organization by slug (async)."""
+        try:
+            norm = security.normalise_slug(slug)
+        except ValueError:
+            return None
+        return await cls.objects.filter(slug=norm).first()
+
+    @classmethod
+    def get_by_domain(cls, domain: str) -> Optional["Organization"]:
+        """Find the active organization claiming ``domain`` (sync)."""
+        try:
+            norm = security.normalise_domain(domain)
+        except ValueError:
+            return None
+        for org in cls.objects.filter_sync(is_active=True).all_sync():
+            if norm in (org.verified_domains or []):
+                return org
+        return None
+
+    @classmethod
+    async def get_by_domain_async(cls, domain: str) -> Optional["Organization"]:
+        """Find the active organization claiming ``domain`` (async)."""
+        try:
+            norm = security.normalise_domain(domain)
+        except ValueError:
+            return None
+        for org in await cls.objects.filter(is_active=True).all():
+            if norm in (org.verified_domains or []):
+                return org
+        return None
+
+
+class Role(Document):
+    """A global or organization-scoped role carrying wildcard permissions.
+
+    Global roles leave ``org_id`` as ``None``; organization-scoped roles set
+    ``org_id`` to the owning ``Organization`` record ID. ``scope_key`` enforces
+    uniqueness of ``(org_id, name)`` cleanly across SurrealDB 3 and 4.
+    """
+
+    name = StringField(required=True, indexed=True)
+    org_id = RecordIDField(indexed=True)
+    #: Deterministic uniqueness key: ``"global:<name>"`` or ``"<org_id>:<name>"``.
+    scope_key = StringField(required=True, indexed=True, unique=True)
+    description = StringField()
+    permissions = ListField(StringField(), default=list)
+    is_system = BooleanField(default=False)
+    metadata = DictField(default=dict)
+    created_at = DateTimeField(default=_utcnow)
+    updated_at = DateTimeField(default=_utcnow)
+
+    class Meta:
+        collection = "roles"
+
+    @staticmethod
+    def build_scope_key(name: str, org_id: Optional[Any] = None) -> str:
+        clean_name = security.normalise_scope(name)
+        if not clean_name:
+            raise ValueError("role name must be a non-empty identifier without spaces")
+        canonical_org = security.canonical_record_id(org_id)
+        prefix = canonical_org or "global"
+        return f"{prefix}:{clean_name}"
+
+    @classmethod
+    def _build(
+        cls,
+        name: str,
+        permissions: Optional[Iterable[str]] = None,
+        *,
+        org_id: Optional[Any] = None,
+        description: Optional[str] = None,
+        is_system: bool = False,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> "Role":
+        clean_name = security.normalise_scope(name)
+        if not clean_name:
+            raise ValueError("role name must be a non-empty identifier without spaces")
+        canonical_org = security.canonical_record_id(org_id)
+        if org_id is not None and canonical_org is None:
+            raise ValueError(f"invalid org_id {org_id!r}")
+        return cls(
+            name=clean_name,
+            org_id=canonical_org,
+            scope_key=cls.build_scope_key(clean_name, canonical_org),
+            description=description,
+            permissions=_dedupe_clean_strings(permissions),
+            is_system=bool(is_system),
+            metadata=metadata or {},
+        )
+
+    @classmethod
+    def create(
+        cls,
+        name: str,
+        permissions: Optional[Iterable[str]] = None,
+        *,
+        org_id: Optional[Any] = None,
+        description: Optional[str] = None,
+        is_system: bool = False,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> "Role":
+        """Create and persist a role (sync)."""
+        role = cls._build(
+            name,
+            permissions,
+            org_id=org_id,
+            description=description,
+            is_system=is_system,
+            metadata=metadata,
+        )
+        role.save_sync()
+        return role
+
+    @classmethod
+    async def create_async(
+        cls,
+        name: str,
+        permissions: Optional[Iterable[str]] = None,
+        *,
+        org_id: Optional[Any] = None,
+        description: Optional[str] = None,
+        is_system: bool = False,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> "Role":
+        """Create and persist a role (async)."""
+        role = cls._build(
+            name,
+            permissions,
+            org_id=org_id,
+            description=description,
+            is_system=is_system,
+            metadata=metadata,
+        )
+        await role.save()
+        return role
+
+    def has_permission(self, permission: str) -> bool:
+        """True when this role grants ``permission`` (wildcard-aware)."""
+        return security.has_permission(self.permissions or [], permission)
+
+
+class OrgMembership(Document):
+    """Links a user to an ``Organization`` with tenant-scoped roles and grants.
+
+    ``user_id`` is a ``RecordIDField`` (never a ``ReferenceField``) so custom
+    ``UserBuiltin`` subclasses registered via ``configure_user_class()`` work
+    without schema conflicts.
+    """
+
+    org_id = RecordIDField(required=True, indexed=True)
+    user_id = RecordIDField(required=True, indexed=True)
+    #: Deterministic uniqueness key: ``"<org_id>|<user_id>"``.
+    membership_key = StringField(required=True, indexed=True, unique=True)
+    roles = ListField(StringField(), default=list)
+    permissions = ListField(StringField(), default=list)
+    is_active = BooleanField(default=True, indexed=True)
+    metadata = DictField(default=dict)
+    created_at = DateTimeField(default=_utcnow)
+    updated_at = DateTimeField(default=_utcnow)
+
+    class Meta:
+        collection = "org_memberships"
+
+    @staticmethod
+    def build_membership_key(org_id: Any, user_id: Any) -> str:
+        canonical_org = security.canonical_record_id(org_id)
+        canonical_user = security.canonical_record_id(user_id)
+        if not canonical_org:
+            raise ValueError(f"invalid org_id {org_id!r}")
+        if not canonical_user:
+            raise ValueError(f"invalid user_id {user_id!r}")
+        return f"{canonical_org}|{canonical_user}"
+
+    @classmethod
+    def _build(
+        cls,
+        org_id: Any,
+        user_id: Any,
+        *,
+        roles: Optional[Iterable[str]] = None,
+        permissions: Optional[Iterable[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> "OrgMembership":
+        canonical_org = security.canonical_record_id(org_id)
+        canonical_user = security.canonical_record_id(user_id)
+        key = cls.build_membership_key(canonical_org, canonical_user)
+        return cls(
+            org_id=canonical_org,
+            user_id=canonical_user,
+            membership_key=key,
+            roles=_dedupe_clean_strings(roles),
+            permissions=_dedupe_clean_strings(permissions),
+            is_active=True,
+            metadata=metadata or {},
+        )
+
+    @classmethod
+    def create(
+        cls,
+        org_id: Any,
+        user_id: Any,
+        *,
+        roles: Optional[Iterable[str]] = None,
+        permissions: Optional[Iterable[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> "OrgMembership":
+        """Create and persist an organization membership (sync)."""
+        membership = cls._build(
+            org_id,
+            user_id,
+            roles=roles,
+            permissions=permissions,
+            metadata=metadata,
+        )
+        membership.save_sync()
+        return membership
+
+    @classmethod
+    async def create_async(
+        cls,
+        org_id: Any,
+        user_id: Any,
+        *,
+        roles: Optional[Iterable[str]] = None,
+        permissions: Optional[Iterable[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> "OrgMembership":
+        """Create and persist an organization membership (async)."""
+        membership = cls._build(
+            org_id,
+            user_id,
+            roles=roles,
+            permissions=permissions,
+            metadata=metadata,
+        )
+        await membership.save()
+        return membership

@@ -12,11 +12,20 @@ import pytest_asyncio
 from surrealengine import create_connection
 
 from surrealengine_auth import SurrealEngineAuth, security
-from surrealengine_auth.models import APIKey, SecurityEvent, User
+from surrealengine_auth.models import (
+    APIKey,
+    Organization,
+    OrgMembership,
+    Role,
+    SecurityEvent,
+    User,
+)
 from surrealengine_auth.service import _MEMORY_ATTEMPTS
 
 
 TEST_SECRET = "test-signing-secret-0123456789abcdef"
+
+_TEST_MODELS = (User, APIKey, SecurityEvent, Organization, Role, OrgMembership)
 
 
 @pytest.fixture(scope="session")
@@ -31,7 +40,7 @@ async def async_connection():
         "mem://", "auth_test", "async_db", async_mode=True, make_default=True
     )
     await conn.connect()
-    for model in (User, APIKey, SecurityEvent):
+    for model in _TEST_MODELS:
         await model.create_table()
         await model.create_indexes()
     yield conn
@@ -48,7 +57,7 @@ def sync_connection():
         "mem://", "auth_test", "sync_db", async_mode=False, make_default=True
     )
     conn.connect()
-    for model in (User, APIKey, SecurityEvent):
+    for model in _TEST_MODELS:
         model.create_table_sync()
         model.create_indexes_sync()
     yield conn

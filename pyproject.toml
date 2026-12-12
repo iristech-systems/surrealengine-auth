@@ -26,7 +26,7 @@ classifiers = [
     "Topic :: Security",
 ]
 dependencies = [
-    "surrealengine>=2.2.0,<3",
+    "surrealengine>=2.2.1,<3",
     # surrealengine 2.2.x pins surrealdb>=3.0.0,<4; surrealdb-embedded 3.0.0
     # ships the embedded SurrealDB 4.0 engine. Keep the explicit floor so
     # resolvers pick a compatible SDK without conflicting with surrealengine.
@@ -41,9 +41,9 @@ dependencies = [
 
 [project.optional-dependencies]
 # Embedded SurrealDB engine (mem://, file://, surrealkv://) - used by the test suite
-embedded = ["surrealengine[embedded]>=2.2.0,<3"]
+embedded = ["surrealengine[embedded]>=2.2.1,<3"]
 dev = [
-    "surrealengine[embedded]>=2.2.0,<3",
+    "surrealengine[embedded]>=2.2.1,<3",
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
 ]
