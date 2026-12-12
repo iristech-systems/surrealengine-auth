@@ -36,6 +36,7 @@ CHANGELOG.md for the 0.1.x migration notes.
 
 from .models import (
     APIKey,
+    LockoutRecord,
     Organization,
     OrgMembership,
     Role,
@@ -43,6 +44,8 @@ from .models import (
     TOTPManager,
     User,
     UserBuiltin,
+    UserIdentity,
+    UserSession,
 )
 from .service import (
     AuthenticationError,
@@ -59,6 +62,7 @@ __all__ = [
     "AuthenticationError",
     "EmailService",
     "LockoutError",
+    "LockoutRecord",
     "OrgMembership",
     "Organization",
     "PermissionDenied",
@@ -69,6 +73,8 @@ __all__ = [
     "TOTPManager",
     "User",
     "UserBuiltin",
+    "UserIdentity",
+    "UserSession",
     "get_logger",
     "security",
 ]

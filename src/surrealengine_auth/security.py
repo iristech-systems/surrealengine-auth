@@ -47,6 +47,8 @@ __all__ = [
     "dummy_verify",
     "generate_api_key",
     "hash_api_key",
+    "generate_session_token",
+    "hash_session_token",
     "AppSecretConfig",
     "constant_time_equals",
     "constant_time_contains",
@@ -287,6 +289,26 @@ def hash_api_key(api_key: str, *, app_secret: Optional[str] = None) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def generate_session_token() -> str:
+    """Generate a high-entropy (256-bit) URL-safe opaque session token."""
+    return secrets.token_urlsafe(32)
+
+
+def hash_session_token(
+    session_token: str, *, app_secret: Optional[str] = None
+) -> str:
+    """Return the domain-separated digest stored for ``session_token``.
+
+    Domain-separated from :func:`hash_api_key` with a ``session:`` prefix so a
+    token from one credential class can never match a digest from another.
+    """
+    key = app_secret or AppSecretConfig.secret
+    raw = f"session:{session_token}".encode("utf-8")
+    if key:
+        return hmac.new(key.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+    return hashlib.sha256(raw).hexdigest()
+
+
 def constant_time_equals(left: Optional[str], right: Optional[str]) -> bool:
     """Compare two strings without leaking their contents through timing."""
     if not isinstance(left, str) or not isinstance(right, str):
@@ -504,6 +526,13 @@ SENSITIVE_FIELD_NAMES = frozenset(
         "key_hash",
         "api_key",
         "confirmation_token",
+        "session_token",
+        "token_hash",
+        "refresh_token",
+        "access_token",
+        "id_token",
+        "client_secret",
+        "private_key",
         "token",
         "code",
         "secret",

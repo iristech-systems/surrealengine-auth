@@ -38,6 +38,7 @@ from .email_service import EmailService
 from .logger import get_logger
 from .models import (
     APIKey,
+    LockoutRecord,
     Organization,
     OrgMembership,
     Role,
@@ -45,6 +46,8 @@ from .models import (
     TOTPManager,
     User,
     UserBuiltin,
+    UserIdentity,
+    UserSession,
 )
 
 __all__ = [
@@ -378,6 +381,10 @@ class SurrealEngineAuth:
     lockout_seconds: int = 900
     #: Window in which failed attempts are counted, in seconds.
     attempt_window_seconds: int = 900
+    #: Default sliding idle timeout for DB-backed sessions, in seconds (30 min).
+    default_session_idle_ttl: int = 1800
+    #: Default hard maximum lifetime for DB-backed sessions, in seconds (7 days).
+    default_session_absolute_ttl: int = 86400 * 7
 
     # ------------------------------------------------------------------ #
     # Configuration
@@ -472,6 +479,9 @@ class SurrealEngineAuth:
             Organization,
             Role,
             OrgMembership,
+            UserIdentity,
+            UserSession,
+            LockoutRecord,
         ):
             _converge_table_sync(model)
             model.create_indexes_sync()
@@ -489,6 +499,9 @@ class SurrealEngineAuth:
             Organization,
             Role,
             OrgMembership,
+            UserIdentity,
+            UserSession,
+            LockoutRecord,
         ):
             await _converge_table_async(model)
             await model.create_indexes()
@@ -534,49 +547,129 @@ class SurrealEngineAuth:
         return count
 
     @classmethod
+    def _record_is_locked(cls, record: LockoutRecord) -> bool:
+        if cls.max_attempts <= 0:
+            return False
+        count = int(record.attempts or 0)
+        if count < cls.max_attempts:
+            return False
+        now = _utcnow()
+        if record.locked_until is not None and now < _as_utc(record.locked_until):
+            return True
+        return cls._lockout_active(count, record.last_failed_at)
+
+    @classmethod
+    def _apply_lockout_bump(cls, record: LockoutRecord) -> int:
+        now = _utcnow()
+        window = max(cls.attempt_window_seconds, cls.lockout_seconds)
+        if (
+            record.last_failed_at is not None
+            and (now - _as_utc(record.last_failed_at)).total_seconds() >= window
+            and (record.locked_until is None or now >= _as_utc(record.locked_until))
+        ):
+            record.attempts = 0
+            record.locked_until = None
+        count = int(record.attempts or 0) + 1
+        record.attempts = count
+        record.last_failed_at = now
+        if cls.max_attempts > 0 and count >= cls.max_attempts:
+            record.locked_until = now + timedelta(seconds=cls.lockout_seconds)
+        record.updated_at = now
+        return count
+
+    @classmethod
+    def _bump_db_lockout_sync(cls, identifier: str) -> Optional[int]:
+        key = cls._lockout_key(identifier)
+        if not key:
+            return None
+        try:
+            record = LockoutRecord.objects.filter_sync(
+                identifier_key=key
+            ).first_sync()
+            if record is None:
+                record = LockoutRecord(identifier_key=key, attempts=0)
+            count = cls._apply_lockout_bump(record)
+            record.save_sync()
+            return count
+        except Exception:
+            return None
+
+    @classmethod
+    async def _bump_db_lockout_async(cls, identifier: str) -> Optional[int]:
+        key = cls._lockout_key(identifier)
+        if not key:
+            return None
+        try:
+            record = await LockoutRecord.objects.filter(
+                identifier_key=key
+            ).first()
+            if record is None:
+                record = LockoutRecord(identifier_key=key, attempts=0)
+            count = cls._apply_lockout_bump(record)
+            await record.save()
+            return count
+        except Exception:
+            return None
+
+    @classmethod
     def _bump_attempts(
         cls, identifier: str, user: Any = _UNSET
     ) -> int:
-        """Increment and return the failure count for ``identifier``.
+        """Increment and return the failure count for ``identifier`` (sync).
 
-        The counter lives on the user record when one exists; otherwise it goes
-        to a process-local dict, since an unknown identifier has nowhere to put
-        it. Callers that already loaded the user should pass it in rather than
-        paying for a second lookup.
+        Persists to the shared :class:`LockoutRecord` table so multi-worker
+        deployments enforce one global counter for both known and unknown
+        identifiers. Also keeps ``user.failed_attempts`` in sync when a user
+        record exists, and falls back to process-local memory only if the
+        ``auth_lockouts`` table has not been provisioned yet.
         """
+        db_count = cls._bump_db_lockout_sync(identifier)
         target = cls._find_user_sync(identifier) if user is _UNSET else user
-        if target is None:
-            return cls._bump_memory(identifier)
-        count = int(target.failed_attempts or 0) + 1
-        target.failed_attempts = count
-        target.last_failed_at = _utcnow()
-        target.save_sync()
-        return count
+        if target is not None:
+            count = db_count if db_count is not None else int(target.failed_attempts or 0) + 1
+            target.failed_attempts = count
+            target.last_failed_at = _utcnow()
+            target.save_sync()
+            return count
+        if db_count is not None:
+            return db_count
+        return cls._bump_memory(identifier)
 
     @classmethod
     async def _bump_attempts_async(
         cls, identifier: str, user: Any = _UNSET
     ) -> int:
         """Async :meth:`_bump_attempts`."""
-        target = cls._find_user_sync(identifier) if user is _UNSET else user
-        if target is None and user is _UNSET:
-            target = await cls._find_user_async(identifier)
-        if target is None:
-            return cls._bump_memory(identifier)
-        count = int(target.failed_attempts or 0) + 1
-        target.failed_attempts = count
-        target.last_failed_at = _utcnow()
-        await target.save()
-        return count
+        db_count = await cls._bump_db_lockout_async(identifier)
+        target = await cls._find_user_async(identifier) if user is _UNSET else user
+        if target is not None:
+            count = db_count if db_count is not None else int(target.failed_attempts or 0) + 1
+            target.failed_attempts = count
+            target.last_failed_at = _utcnow()
+            await target.save()
+            return count
+        if db_count is not None:
+            return db_count
+        return cls._bump_memory(identifier)
 
     @classmethod
     def _clear_attempts(cls, identifier: str, user: Any = _UNSET) -> None:
-        """Reset the failure counter for ``identifier``.
+        """Reset the failure counter for ``identifier`` (sync).
 
         ``user`` should be the instance the caller is about to save. Clearing
         via a second lookup would be undone: the caller's stale instance would
         still hold the old counter and overwrite it on the next save.
         """
+        key = cls._lockout_key(identifier)
+        if key:
+            try:
+                record = LockoutRecord.objects.filter_sync(
+                    identifier_key=key
+                ).first_sync()
+                if record is not None:
+                    record.delete_sync()
+            except Exception:
+                pass
         target = cls._find_user_sync(identifier) if user is _UNSET else user
         if target is not None:
             target.failed_attempts = 0
@@ -590,7 +683,17 @@ class SurrealEngineAuth:
         cls, identifier: str, user: Any = _UNSET
     ) -> None:
         """Async :meth:`_clear_attempts`."""
-        target = cls._find_user_sync(identifier) if user is _UNSET else user
+        key = cls._lockout_key(identifier)
+        if key:
+            try:
+                record = await LockoutRecord.objects.filter(
+                    identifier_key=key
+                ).first()
+                if record is not None:
+                    await record.delete()
+            except Exception:
+                pass
+        target = await cls._find_user_async(identifier) if user is _UNSET else user
         if target is not None:
             target.failed_attempts = 0
             target.last_failed_at = None
@@ -602,6 +705,16 @@ class SurrealEngineAuth:
     def _is_locked_out(cls, identifier: str, user: Any = _UNSET) -> bool:
         if cls.max_attempts <= 0:
             return False
+        key = cls._lockout_key(identifier)
+        if key:
+            try:
+                record = LockoutRecord.objects.filter_sync(
+                    identifier_key=key
+                ).first_sync()
+                if record is not None:
+                    return cls._record_is_locked(record)
+            except Exception:
+                pass
         target = cls._find_user_sync(identifier) if user is _UNSET else user
         if target is not None:
             return cls._lockout_active(
@@ -617,15 +730,111 @@ class SurrealEngineAuth:
         """Async :meth:`_is_locked_out`."""
         if cls.max_attempts <= 0:
             return False
-        target = cls._find_user_sync(identifier) if user is _UNSET else user
-        if target is None and user is _UNSET:
-            target = await cls._find_user_async(identifier)
+        key = cls._lockout_key(identifier)
+        if key:
+            try:
+                record = await LockoutRecord.objects.filter(
+                    identifier_key=key
+                ).first()
+                if record is not None:
+                    return cls._record_is_locked(record)
+            except Exception:
+                pass
+        target = await cls._find_user_async(identifier) if user is _UNSET else user
         if target is not None:
             return cls._lockout_active(
                 int(target.failed_attempts or 0), target.last_failed_at
             )
         count, last = _MEMORY_ATTEMPTS.get(cls._attempts_key(identifier), (0, None))
         return cls._lockout_active(count, last)
+
+    @classmethod
+    def unlock_identifier(cls, identifier: str) -> None:
+        """Manually clear lockout state for ``identifier`` (sync)."""
+        cls._clear_attempts(identifier)
+
+    @classmethod
+    async def unlock_identifier_async(cls, identifier: str) -> None:
+        """Manually clear lockout state for ``identifier`` (async)."""
+        await cls._clear_attempts_async(identifier)
+
+    @classmethod
+    def _ensure_local_identity_sync(
+        cls, user: UserBuiltin, *, touch: bool = False
+    ) -> Optional[UserIdentity]:
+        """Lazily create or touch the ``"local"`` :class:`UserIdentity` (sync)."""
+        canonical_uid = security.canonical_record_id(user.id)
+        if not canonical_uid:
+            return None
+        try:
+            key = UserIdentity.build_identity_key("local", canonical_uid)
+            ident = UserIdentity.objects.filter_sync(
+                identity_key=key
+            ).first_sync()
+            if ident is None:
+                ident = UserIdentity.create(
+                    canonical_uid,
+                    "local",
+                    canonical_uid,
+                    email=user.email,
+                    email_verified=bool(user.confirmed_at),
+                )
+                if touch:
+                    ident.last_used_at = _utcnow()
+                    ident.save_sync()
+                return ident
+            if touch:
+                now = _utcnow()
+                ident.last_used_at = now
+                ident.email = (
+                    user.email.strip().lower()
+                    if isinstance(user.email, str) and user.email.strip()
+                    else ident.email
+                )
+                ident.email_verified = bool(user.confirmed_at)
+                ident.updated_at = now
+                ident.save_sync()
+            return ident
+        except Exception:
+            return None
+
+    @classmethod
+    async def _ensure_local_identity_async(
+        cls, user: UserBuiltin, *, touch: bool = False
+    ) -> Optional[UserIdentity]:
+        """Lazily create or touch the ``"local"`` :class:`UserIdentity` (async)."""
+        canonical_uid = security.canonical_record_id(user.id)
+        if not canonical_uid:
+            return None
+        try:
+            key = UserIdentity.build_identity_key("local", canonical_uid)
+            ident = await UserIdentity.objects.filter(identity_key=key).first()
+            if ident is None:
+                ident = await UserIdentity.create_async(
+                    canonical_uid,
+                    "local",
+                    canonical_uid,
+                    email=user.email,
+                    email_verified=bool(user.confirmed_at),
+                )
+                if touch:
+                    ident.last_used_at = _utcnow()
+                    await ident.save()
+                return ident
+            if touch:
+                now = _utcnow()
+                ident.last_used_at = now
+                ident.email = (
+                    user.email.strip().lower()
+                    if isinstance(user.email, str) and user.email.strip()
+                    else ident.email
+                )
+                ident.email_verified = bool(user.confirmed_at)
+                ident.updated_at = now
+                await ident.save()
+            return ident
+        except Exception:
+            return None
 
     @classmethod
     def _find_user_sync(cls, identifier: str) -> Optional[UserBuiltin]:
@@ -735,6 +944,8 @@ class SurrealEngineAuth:
                 return None, False
             raise
 
+        cls._ensure_local_identity_sync(user, touch=False)
+
         SecurityEvent.log_event(
             event_type="user_registered",
             user_id=user.id,
@@ -782,6 +993,8 @@ class SurrealEngineAuth:
             if _is_unique_violation(exc):
                 return None, False
             raise
+
+        await cls._ensure_local_identity_async(user, touch=False)
 
         await SecurityEvent.log_event_async(
             event_type="user_registered",
@@ -853,6 +1066,7 @@ class SurrealEngineAuth:
         cls._clear_attempts(username_or_email, authenticated)
         authenticated.last_login = _utcnow()
         authenticated.save_sync()
+        cls._ensure_local_identity_sync(authenticated, touch=True)
 
         resolved_org_id: Optional[str] = None
         if org_id is not None:
@@ -935,6 +1149,7 @@ class SurrealEngineAuth:
         await cls._clear_attempts_async(username_or_email, authenticated)
         authenticated.last_login = _utcnow()
         await authenticated.save()
+        await cls._ensure_local_identity_async(authenticated, touch=True)
 
         resolved_org_id: Optional[str] = None
         if org_id is not None:
@@ -1662,24 +1877,14 @@ class SurrealEngineAuth:
         current_password: Optional[str] = None,
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
+        *,
+        except_session_id: Optional[str] = None,
     ) -> UserBuiltin:
         """Set a new password for ``user`` and revoke what the old one had (sync).
 
-        This is the supported way to change a password. 0.1.x had no
-        service-level entry point for it, so callers reached for
-        ``user.set_password(...)`` directly, which hashed the new password
-        and left every session and API key the old password had opened
-        alive.
-
-        When ``current_password`` is given it is verified first, so a caller
-        that has not already established the caller's identity cannot rotate
-        the credential. Callers that have already authenticated the user (an
-        admin, or a session holding the old password) may omit it.
-
-        Changing the password revokes the account's API keys and its
-        outstanding passwordless-login and email-2FA material. A password
-        that leaks should not leave the things it unlocked usable, and a
-        rotated password is the usual response to a suspected compromise.
+        Changing the password revokes the account's active sessions (unless
+        preserved via ``except_session_id``), its API keys, and its
+        outstanding passwordless-login and email-2FA material.
 
         Raises:
             AuthenticationError: ``current_password`` was supplied and is wrong.
@@ -1688,6 +1893,13 @@ class SurrealEngineAuth:
         cls._verify_current_password(user, current_password)
 
         revoked = cls._revoke_on_password_change_sync(user, ip_address, user_agent)
+        revoked_sessions = cls._revoke_user_sessions_safe_sync(
+            user,
+            except_session_id=except_session_id,
+            reason="Password changed",
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
 
         user.set_password(new_password)
         # A password change is a successful authentication; the failure
@@ -1695,6 +1907,7 @@ class SurrealEngineAuth:
         cls._clear_attempts(user.username, user)
         user.last_login = _utcnow()
         user.save_sync()
+        cls._ensure_local_identity_sync(user, touch=False)
 
         SecurityEvent.log_event(
             event_type="password_changed",
@@ -1704,6 +1917,7 @@ class SurrealEngineAuth:
             details={
                 "username": user.username,
                 "revoked_api_keys": revoked,
+                "revoked_sessions": revoked_sessions,
             },
         )
         return user
@@ -1716,6 +1930,8 @@ class SurrealEngineAuth:
         current_password: Optional[str] = None,
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
+        *,
+        except_session_id: Optional[str] = None,
     ) -> UserBuiltin:
         """Set a new password for ``user`` and revoke what the old one had.
 
@@ -1727,11 +1943,19 @@ class SurrealEngineAuth:
         revoked = await cls._revoke_on_password_change_async(
             user, ip_address, user_agent
         )
+        revoked_sessions = await cls._revoke_user_sessions_safe_async(
+            user,
+            except_session_id=except_session_id,
+            reason="Password changed",
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
 
         await user.set_password_async(new_password)
         await cls._clear_attempts_async(user.username, user)
         user.last_login = _utcnow()
         await user.save()
+        await cls._ensure_local_identity_async(user, touch=False)
 
         await SecurityEvent.log_event_async(
             event_type="password_changed",
@@ -1741,6 +1965,7 @@ class SurrealEngineAuth:
             details={
                 "username": user.username,
                 "revoked_api_keys": revoked,
+                "revoked_sessions": revoked_sessions,
             },
         )
         return user
@@ -1814,11 +2039,18 @@ class SurrealEngineAuth:
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
     ) -> UserBuiltin:
-        """Deactivate an account and revoke all of its keys (sync).
+        """Deactivate an account and revoke all of its sessions and keys (sync).
 
-        Keys are revoked first: 0.1.x saved the deactivation and then revoked
-        keys, so a failure in between left live keys on a disabled account.
+        Sessions and keys are revoked first: 0.1.x saved the deactivation and
+        then revoked keys, so a failure in between left live credentials on a
+        disabled account.
         """
+        revoked_sessions = cls._revoke_user_sessions_safe_sync(
+            user,
+            reason="User account deactivated",
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
         revoked: List[str] = []
         for key in user.get_active_api_keys():
             key.revoke()
@@ -1848,6 +2080,55 @@ class SurrealEngineAuth:
                 "username": user.username,
                 "email": user.email,
                 "revoked_api_keys": revoked,
+                "revoked_sessions": revoked_sessions,
+            },
+        )
+        return user
+
+    @classmethod
+    async def deactivate_user_async(
+        cls,
+        user: UserBuiltin,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> UserBuiltin:
+        """Deactivate an account and revoke all of its sessions and keys (async)."""
+        revoked_sessions = await cls._revoke_user_sessions_safe_async(
+            user,
+            reason="User account deactivated",
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        revoked: List[str] = []
+        for key in await user.get_active_api_keys_async():
+            await key.revoke_async()
+            revoked.append(key.key_id)
+            await SecurityEvent.log_event_async(
+                event_type="api_key_revoked",
+                user_id=user.id,
+                ip_address=ip_address,
+                user_agent=user_agent,
+                details={
+                    "username": user.username,
+                    "api_key_id": key.key_id,
+                    "reason": "User account deactivated",
+                },
+            )
+
+        user.is_active = False
+        user.updated_at = _utcnow()
+        await user.save()
+
+        await SecurityEvent.log_event_async(
+            event_type="user_deactivated",
+            user_id=user.id,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={
+                "username": user.username,
+                "email": user.email,
+                "revoked_api_keys": revoked,
+                "revoked_sessions": revoked_sessions,
             },
         )
         return user
@@ -1864,6 +2145,26 @@ class SurrealEngineAuth:
         user.updated_at = _utcnow()
         user.save_sync()
         SecurityEvent.log_event(
+            event_type="user_activated",
+            user_id=user.id,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"username": user.username, "email": user.email},
+        )
+        return user
+
+    @classmethod
+    async def activate_user_async(
+        cls,
+        user: UserBuiltin,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> UserBuiltin:
+        """Reactivate an account (async)."""
+        user.is_active = True
+        user.updated_at = _utcnow()
+        await user.save()
+        await SecurityEvent.log_event_async(
             event_type="user_activated",
             user_id=user.id,
             ip_address=ip_address,
@@ -3676,6 +3977,772 @@ class SurrealEngineAuth:
             },
         )
         raise PermissionDenied(f"Missing required permission: {permission}")
+
+    # ------------------------------------------------------------------ #
+    # Decoupled identities
+    # ------------------------------------------------------------------ #
+
+    @classmethod
+    def link_identity(
+        cls,
+        user: Any,
+        provider: str,
+        provider_subject: str,
+        *,
+        email: Optional[str] = None,
+        email_verified: bool = False,
+        provider_data: Optional[Dict[str, Any]] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> UserIdentity:
+        """Link a provider identity (e.g. ``"oidc:zitadel"``) to ``user`` (sync)."""
+        user_id = cls._resolve_user_id(user)
+        if not user_id:
+            raise ValueError("user must be a persisted user or valid record ID")
+        try:
+            ident = UserIdentity.create(
+                user_id,
+                provider,
+                provider_subject,
+                email=email,
+                email_verified=email_verified,
+                provider_data=provider_data,
+            )
+        except Exception as exc:
+            if _is_unique_violation(exc):
+                raise ValueError(
+                    f"identity ({provider!r}, {provider_subject!r}) is already linked"
+                ) from exc
+            raise
+        SecurityEvent.log_event(
+            event_type="identity_linked",
+            user_id=user_id,
+            actor_type="user",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={
+                "provider": ident.provider,
+                "provider_subject": ident.provider_subject,
+            },
+        )
+        return ident
+
+    @classmethod
+    async def link_identity_async(
+        cls,
+        user: Any,
+        provider: str,
+        provider_subject: str,
+        *,
+        email: Optional[str] = None,
+        email_verified: bool = False,
+        provider_data: Optional[Dict[str, Any]] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> UserIdentity:
+        """Link a provider identity to ``user`` (async)."""
+        user_id = cls._resolve_user_id(user)
+        if not user_id:
+            raise ValueError("user must be a persisted user or valid record ID")
+        try:
+            ident = await UserIdentity.create_async(
+                user_id,
+                provider,
+                provider_subject,
+                email=email,
+                email_verified=email_verified,
+                provider_data=provider_data,
+            )
+        except Exception as exc:
+            if _is_unique_violation(exc):
+                raise ValueError(
+                    f"identity ({provider!r}, {provider_subject!r}) is already linked"
+                ) from exc
+            raise
+        await SecurityEvent.log_event_async(
+            event_type="identity_linked",
+            user_id=user_id,
+            actor_type="user",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={
+                "provider": ident.provider,
+                "provider_subject": ident.provider_subject,
+            },
+        )
+        return ident
+
+    @staticmethod
+    def get_identity(provider: str, provider_subject: str) -> Optional[UserIdentity]:
+        """Look up a provider identity by ``(provider, provider_subject)`` (sync)."""
+        try:
+            key = UserIdentity.build_identity_key(provider, provider_subject)
+        except ValueError:
+            return None
+        return UserIdentity.objects.filter_sync(identity_key=key).first_sync()
+
+    @staticmethod
+    async def get_identity_async(
+        provider: str, provider_subject: str
+    ) -> Optional[UserIdentity]:
+        """Look up a provider identity by ``(provider, provider_subject)`` (async)."""
+        try:
+            key = UserIdentity.build_identity_key(provider, provider_subject)
+        except ValueError:
+            return None
+        return await UserIdentity.objects.filter(identity_key=key).first()
+
+    @classmethod
+    def get_user_by_identity(
+        cls, provider: str, provider_subject: str
+    ) -> Optional[UserBuiltin]:
+        """Resolve the user linked to ``(provider, provider_subject)`` (sync)."""
+        ident = cls.get_identity(provider, provider_subject)
+        if ident is None:
+            return None
+        return cls._user_class.objects.get_sync(id=ident.user_id, allow_none=True)
+
+    @classmethod
+    async def get_user_by_identity_async(
+        cls, provider: str, provider_subject: str
+    ) -> Optional[UserBuiltin]:
+        """Resolve the user linked to ``(provider, provider_subject)`` (async)."""
+        ident = await cls.get_identity_async(provider, provider_subject)
+        if ident is None:
+            return None
+        return await cls._user_class.objects.get(id=ident.user_id, allow_none=True)
+
+    @classmethod
+    def list_user_identities(cls, user: Any) -> List[UserIdentity]:
+        """List all identities linked to ``user`` (sync)."""
+        user_id = cls._resolve_user_id(user)
+        if not user_id:
+            return []
+        return list(UserIdentity.objects.filter_sync(user_id=user_id).all_sync())
+
+    @classmethod
+    async def list_user_identities_async(cls, user: Any) -> List[UserIdentity]:
+        """List all identities linked to ``user`` (async)."""
+        user_id = cls._resolve_user_id(user)
+        if not user_id:
+            return []
+        return list(await UserIdentity.objects.filter(user_id=user_id).all())
+
+    @classmethod
+    def unlink_identity(
+        cls,
+        user: Any,
+        provider: str,
+        provider_subject: Optional[str] = None,
+        *,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> bool:
+        """Unlink a provider identity owned by ``user`` (sync)."""
+        user_id = cls._resolve_user_id(user)
+        if not user_id:
+            return False
+        identities = cls.list_user_identities(user_id)
+        target = None
+        for ident in identities:
+            if ident.provider != provider:
+                continue
+            if provider_subject is not None and ident.provider_subject != provider_subject:
+                continue
+            target = ident
+            break
+        if target is None:
+            return False
+        target.delete_sync()
+        SecurityEvent.log_event(
+            event_type="identity_unlinked",
+            user_id=user_id,
+            actor_type="user",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={
+                "provider": target.provider,
+                "provider_subject": target.provider_subject,
+            },
+        )
+        return True
+
+    @classmethod
+    async def unlink_identity_async(
+        cls,
+        user: Any,
+        provider: str,
+        provider_subject: Optional[str] = None,
+        *,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> bool:
+        """Unlink a provider identity owned by ``user`` (async)."""
+        user_id = cls._resolve_user_id(user)
+        if not user_id:
+            return False
+        identities = await cls.list_user_identities_async(user_id)
+        target = None
+        for ident in identities:
+            if ident.provider != provider:
+                continue
+            if provider_subject is not None and ident.provider_subject != provider_subject:
+                continue
+            target = ident
+            break
+        if target is None:
+            return False
+        await target.delete()
+        await SecurityEvent.log_event_async(
+            event_type="identity_unlinked",
+            user_id=user_id,
+            actor_type="user",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={
+                "provider": target.provider,
+                "provider_subject": target.provider_subject,
+            },
+        )
+        return True
+
+    # ------------------------------------------------------------------ #
+    # DB-backed sessions
+    # ------------------------------------------------------------------ #
+
+    @classmethod
+    def _resolve_session_ttls(
+        cls,
+        org: Optional[Organization],
+        idle_ttl: Optional[int],
+        absolute_ttl: Optional[int],
+    ) -> Tuple[int, int]:
+        eff_idle = (
+            idle_ttl
+            if idle_ttl is not None
+            else (
+                org.session_idle_ttl
+                if (org is not None and org.session_idle_ttl is not None)
+                else cls.default_session_idle_ttl
+            )
+        )
+        eff_abs = (
+            absolute_ttl
+            if absolute_ttl is not None
+            else (
+                org.session_absolute_ttl
+                if (org is not None and org.session_absolute_ttl is not None)
+                else cls.default_session_absolute_ttl
+            )
+        )
+        return int(eff_idle), int(eff_abs)
+
+    @classmethod
+    def create_session(
+        cls,
+        user: UserBuiltin,
+        *,
+        org_id: Optional[Any] = None,
+        auth_method: str = "local",
+        mfa_verified: bool = False,
+        idle_ttl: Optional[int] = None,
+        absolute_ttl: Optional[int] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Issue a DB-backed session for ``user`` (sync).
+
+        Returns ``{"session": session.to_dict(), "session_token": raw_token,
+        "user": user.to_dict()}``. The raw ``session_token`` is returned once
+        and never persisted in plaintext.
+        """
+        if user is None or not user.is_active:
+            raise AuthenticationError("Cannot create session for inactive user")
+        resolved_org = cls._resolve_org_sync(org_id) if org_id is not None else None
+        if org_id is not None:
+            if resolved_org is None or not resolved_org.is_active:
+                raise PermissionDenied("Organization is not active")
+            membership = cls.get_org_membership(resolved_org, user)
+            if membership is None or not membership.is_active:
+                raise PermissionDenied(
+                    "User is not an active member of this organization"
+                )
+        eff_idle, eff_abs = cls._resolve_session_ttls(
+            resolved_org, idle_ttl, absolute_ttl
+        )
+        session, raw_token = UserSession.create(
+            user.id,
+            org_id=resolved_org.id if resolved_org is not None else None,
+            auth_method=auth_method,
+            mfa_verified=mfa_verified,
+            idle_ttl=eff_idle,
+            absolute_ttl=eff_abs,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            metadata=metadata,
+            app_secret=cls.get_app_secret(),
+        )
+        SecurityEvent.log_event(
+            event_type="session_created",
+            user_id=user.id,
+            org_id=resolved_org.id if resolved_org is not None else None,
+            actor_type="user",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={
+                "session_id": session.session_id,
+                "auth_method": session.auth_method,
+                "mfa_verified": session.mfa_verified,
+            },
+        )
+        return {
+            "session": session.to_dict(),
+            "session_token": raw_token,
+            "user": user.to_dict(),
+        }
+
+    @classmethod
+    async def create_session_async(
+        cls,
+        user: UserBuiltin,
+        *,
+        org_id: Optional[Any] = None,
+        auth_method: str = "local",
+        mfa_verified: bool = False,
+        idle_ttl: Optional[int] = None,
+        absolute_ttl: Optional[int] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Issue a DB-backed session for ``user`` (async)."""
+        if user is None or not user.is_active:
+            raise AuthenticationError("Cannot create session for inactive user")
+        resolved_org = (
+            await cls._resolve_org_async(org_id) if org_id is not None else None
+        )
+        if org_id is not None:
+            if resolved_org is None or not resolved_org.is_active:
+                raise PermissionDenied("Organization is not active")
+            membership = await cls.get_org_membership_async(resolved_org, user)
+            if membership is None or not membership.is_active:
+                raise PermissionDenied(
+                    "User is not an active member of this organization"
+                )
+        eff_idle, eff_abs = cls._resolve_session_ttls(
+            resolved_org, idle_ttl, absolute_ttl
+        )
+        session, raw_token = await UserSession.create_async(
+            user.id,
+            org_id=resolved_org.id if resolved_org is not None else None,
+            auth_method=auth_method,
+            mfa_verified=mfa_verified,
+            idle_ttl=eff_idle,
+            absolute_ttl=eff_abs,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            metadata=metadata,
+            app_secret=cls.get_app_secret(),
+        )
+        await SecurityEvent.log_event_async(
+            event_type="session_created",
+            user_id=user.id,
+            org_id=resolved_org.id if resolved_org is not None else None,
+            actor_type="user",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={
+                "session_id": session.session_id,
+                "auth_method": session.auth_method,
+                "mfa_verified": session.mfa_verified,
+            },
+        )
+        return {
+            "session": session.to_dict(),
+            "session_token": raw_token,
+            "user": user.to_dict(),
+        }
+
+    @classmethod
+    def authenticate_with_session(
+        cls,
+        session_token: str,
+        *,
+        org_id: Optional[Any] = None,
+        touch: bool = True,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Tuple[UserBuiltin, UserSession]:
+        """Validate a session token and return ``(user, session)`` (sync).
+
+        Raises:
+            AuthenticationError: unknown, expired, or revoked session, or
+                missing/inactive user.
+            PermissionDenied: session tenant mismatch or inactive org/membership.
+        """
+        session = UserSession.verify_token(
+            session_token,
+            app_secret=cls.get_app_secret(),
+            touch=touch,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        if session is None:
+            raise AuthenticationError("Invalid or expired session")
+        user = cls._user_class.objects.get_sync(id=session.user_id, allow_none=True)
+        if user is None or not user.is_active:
+            raise AuthenticationError("Invalid or expired session")
+
+        if org_id is not None:
+            resolved_org = cls._resolve_org_sync(org_id)
+            if resolved_org is None or not resolved_org.is_active:
+                raise PermissionDenied("Organization is not active")
+            target_org_id = security.canonical_record_id(resolved_org.id)
+            session_org_id = security.canonical_record_id(session.org_id)
+            if session_org_id is not None and session_org_id != target_org_id:
+                raise PermissionDenied("Session is scoped to a different organization")
+            membership = cls.get_org_membership(resolved_org, user)
+            if membership is None or not membership.is_active:
+                raise PermissionDenied(
+                    "User is not an active member of this organization"
+                )
+        elif session.org_id is not None:
+            org = Organization.objects.get_sync(id=session.org_id, allow_none=True)
+            if org is None or not org.is_active:
+                raise PermissionDenied("Organization is not active")
+
+        return user, session
+
+    @classmethod
+    async def authenticate_with_session_async(
+        cls,
+        session_token: str,
+        *,
+        org_id: Optional[Any] = None,
+        touch: bool = True,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Tuple[UserBuiltin, UserSession]:
+        """Validate a session token and return ``(user, session)`` (async)."""
+        session = await UserSession.verify_token_async(
+            session_token,
+            app_secret=cls.get_app_secret(),
+            touch=touch,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        if session is None:
+            raise AuthenticationError("Invalid or expired session")
+        user = await cls._user_class.objects.get(id=session.user_id, allow_none=True)
+        if user is None or not user.is_active:
+            raise AuthenticationError("Invalid or expired session")
+
+        if org_id is not None:
+            resolved_org = await cls._resolve_org_async(org_id)
+            if resolved_org is None or not resolved_org.is_active:
+                raise PermissionDenied("Organization is not active")
+            target_org_id = security.canonical_record_id(resolved_org.id)
+            session_org_id = security.canonical_record_id(session.org_id)
+            if session_org_id is not None and session_org_id != target_org_id:
+                raise PermissionDenied("Session is scoped to a different organization")
+            membership = await cls.get_org_membership_async(resolved_org, user)
+            if membership is None or not membership.is_active:
+                raise PermissionDenied(
+                    "User is not an active member of this organization"
+                )
+        elif session.org_id is not None:
+            org = await Organization.objects.get(id=session.org_id, allow_none=True)
+            if org is None or not org.is_active:
+                raise PermissionDenied("Organization is not active")
+
+        return user, session
+
+    @classmethod
+    def rotate_session(
+        cls,
+        session_token: str,
+        *,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Rotate a live session's bearer token, invalidating the old one (sync)."""
+        user, session = cls.authenticate_with_session(
+            session_token, touch=False, ip_address=ip_address, user_agent=user_agent
+        )
+        new_token = session.rotate(
+            app_secret=cls.get_app_secret(),
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        SecurityEvent.log_event(
+            event_type="session_rotated",
+            user_id=user.id,
+            org_id=session.org_id,
+            actor_type="user",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"session_id": session.session_id},
+        )
+        return {
+            "session": session.to_dict(),
+            "session_token": new_token,
+            "user": user.to_dict(),
+        }
+
+    @classmethod
+    async def rotate_session_async(
+        cls,
+        session_token: str,
+        *,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Rotate a live session's bearer token, invalidating the old one (async)."""
+        user, session = await cls.authenticate_with_session_async(
+            session_token, touch=False, ip_address=ip_address, user_agent=user_agent
+        )
+        new_token = await session.rotate_async(
+            app_secret=cls.get_app_secret(),
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        await SecurityEvent.log_event_async(
+            event_type="session_rotated",
+            user_id=user.id,
+            org_id=session.org_id,
+            actor_type="user",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"session_id": session.session_id},
+        )
+        return {
+            "session": session.to_dict(),
+            "session_token": new_token,
+            "user": user.to_dict(),
+        }
+
+    @classmethod
+    def revoke_session(
+        cls,
+        session_id_or_token: str,
+        *,
+        user: Optional[Any] = None,
+        reason: Optional[str] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> bool:
+        """Revoke a session by public ``session_id`` or raw token (sync)."""
+        if not session_id_or_token or not isinstance(session_id_or_token, str):
+            return False
+        session = UserSession.objects.filter_sync(
+            session_id=session_id_or_token
+        ).first_sync()
+        if session is None:
+            digest = security.hash_session_token(
+                session_id_or_token, app_secret=cls.get_app_secret()
+            )
+            session = UserSession.objects.filter_sync(
+                token_hash=digest
+            ).first_sync()
+        if session is None or not session.is_active:
+            return False
+        if user is not None:
+            owner_id = cls._resolve_user_id(user)
+            if security.canonical_record_id(session.user_id) != owner_id:
+                return False
+        session.revoke(reason=reason)
+        SecurityEvent.log_event(
+            event_type="session_revoked",
+            user_id=session.user_id,
+            org_id=session.org_id,
+            actor_type="user",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"session_id": session.session_id, "reason": reason},
+        )
+        return True
+
+    @classmethod
+    async def revoke_session_async(
+        cls,
+        session_id_or_token: str,
+        *,
+        user: Optional[Any] = None,
+        reason: Optional[str] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> bool:
+        """Revoke a session by public ``session_id`` or raw token (async)."""
+        if not session_id_or_token or not isinstance(session_id_or_token, str):
+            return False
+        session = await UserSession.objects.filter(
+            session_id=session_id_or_token
+        ).first()
+        if session is None:
+            digest = security.hash_session_token(
+                session_id_or_token, app_secret=cls.get_app_secret()
+            )
+            session = await UserSession.objects.filter(token_hash=digest).first()
+        if session is None or not session.is_active:
+            return False
+        if user is not None:
+            owner_id = cls._resolve_user_id(user)
+            if security.canonical_record_id(session.user_id) != owner_id:
+                return False
+        await session.revoke_async(reason=reason)
+        await SecurityEvent.log_event_async(
+            event_type="session_revoked",
+            user_id=session.user_id,
+            org_id=session.org_id,
+            actor_type="user",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"session_id": session.session_id, "reason": reason},
+        )
+        return True
+
+    @classmethod
+    def list_sessions(
+        cls, user: Any, *, active_only: bool = True
+    ) -> List[UserSession]:
+        """List sessions owned by ``user`` (sync)."""
+        user_id = cls._resolve_user_id(user)
+        if not user_id:
+            return []
+        sessions = list(UserSession.objects.filter_sync(user_id=user_id).all_sync())
+        if active_only:
+            return [s for s in sessions if s.is_usable()]
+        return sessions
+
+    @classmethod
+    async def list_sessions_async(
+        cls, user: Any, *, active_only: bool = True
+    ) -> List[UserSession]:
+        """List sessions owned by ``user`` (async)."""
+        user_id = cls._resolve_user_id(user)
+        if not user_id:
+            return []
+        sessions = list(await UserSession.objects.filter(user_id=user_id).all())
+        if active_only:
+            return [s for s in sessions if s.is_usable()]
+        return sessions
+
+    @classmethod
+    def revoke_all_sessions(
+        cls,
+        user: Any,
+        *,
+        except_session_id: Optional[str] = None,
+        reason: Optional[str] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> int:
+        """Revoke all active sessions for ``user`` (sync). Returns count revoked."""
+        user_id = cls._resolve_user_id(user)
+        if not user_id:
+            return 0
+        revoked_ids: List[str] = []
+        for session in UserSession.objects.filter_sync(user_id=user_id).all_sync():
+            if not session.is_active:
+                continue
+            if except_session_id and session.session_id == except_session_id:
+                continue
+            session.revoke(reason=reason)
+            revoked_ids.append(session.session_id)
+        if revoked_ids:
+            SecurityEvent.log_event(
+                event_type="sessions_revoked_all",
+                user_id=user_id,
+                actor_type="user",
+                ip_address=ip_address,
+                user_agent=user_agent,
+                details={
+                    "revoked_count": len(revoked_ids),
+                    "reason": reason,
+                    "except_session_id": except_session_id,
+                },
+            )
+        return len(revoked_ids)
+
+    @classmethod
+    async def revoke_all_sessions_async(
+        cls,
+        user: Any,
+        *,
+        except_session_id: Optional[str] = None,
+        reason: Optional[str] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> int:
+        """Revoke all active sessions for ``user`` (async). Returns count revoked."""
+        user_id = cls._resolve_user_id(user)
+        if not user_id:
+            return 0
+        revoked_ids: List[str] = []
+        for session in await UserSession.objects.filter(user_id=user_id).all():
+            if not session.is_active:
+                continue
+            if except_session_id and session.session_id == except_session_id:
+                continue
+            await session.revoke_async(reason=reason)
+            revoked_ids.append(session.session_id)
+        if revoked_ids:
+            await SecurityEvent.log_event_async(
+                event_type="sessions_revoked_all",
+                user_id=user_id,
+                actor_type="user",
+                ip_address=ip_address,
+                user_agent=user_agent,
+                details={
+                    "revoked_count": len(revoked_ids),
+                    "reason": reason,
+                    "except_session_id": except_session_id,
+                },
+            )
+        return len(revoked_ids)
+
+    @classmethod
+    def _revoke_user_sessions_safe_sync(
+        cls,
+        user: UserBuiltin,
+        *,
+        except_session_id: Optional[str] = None,
+        reason: Optional[str] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> int:
+        try:
+            return cls.revoke_all_sessions(
+                user,
+                except_session_id=except_session_id,
+                reason=reason,
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+        except Exception:
+            return 0
+
+    @classmethod
+    async def _revoke_user_sessions_safe_async(
+        cls,
+        user: UserBuiltin,
+        *,
+        except_session_id: Optional[str] = None,
+        reason: Optional[str] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> int:
+        try:
+            return await cls.revoke_all_sessions_async(
+                user,
+                except_session_id=except_session_id,
+                reason=reason,
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+        except Exception:
+            return 0
 
 
 #: Failure counters for identifiers with no user record, keyed by fingerprint.

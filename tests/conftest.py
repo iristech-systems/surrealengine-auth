@@ -14,18 +14,31 @@ from surrealengine import create_connection
 from surrealengine_auth import SurrealEngineAuth, security
 from surrealengine_auth.models import (
     APIKey,
+    LockoutRecord,
     Organization,
     OrgMembership,
     Role,
     SecurityEvent,
     User,
+    UserIdentity,
+    UserSession,
 )
 from surrealengine_auth.service import _MEMORY_ATTEMPTS
 
 
 TEST_SECRET = "test-signing-secret-0123456789abcdef"
 
-_TEST_MODELS = (User, APIKey, SecurityEvent, Organization, Role, OrgMembership)
+_TEST_MODELS = (
+    User,
+    APIKey,
+    SecurityEvent,
+    Organization,
+    Role,
+    OrgMembership,
+    UserIdentity,
+    UserSession,
+    LockoutRecord,
+)
 
 
 @pytest.fixture(scope="session")

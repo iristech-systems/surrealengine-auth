@@ -60,6 +60,9 @@ __all__ = [
     "Organization",
     "Role",
     "OrgMembership",
+    "UserIdentity",
+    "UserSession",
+    "LockoutRecord",
 ]
 
 #: TOTP validity window in 30-second steps. 1 accepts the adjacent steps to
@@ -95,7 +98,8 @@ class UserBuiltin(Document):
 
     username = StringField(required=True, indexed=True, unique=True)
     email = EmailField(required=True, indexed=True, unique=True)
-    password_hash = StringField(required=True)
+    #: Self-describing PHC password hash, or ``None`` for federated/passwordless users.
+    password_hash = StringField()
     #: Legacy PBKDF2 salt. Never written by new code paths.
     salt = StringField()
 
@@ -244,12 +248,77 @@ class UserBuiltin(Document):
             metadata=metadata or {},
         )
 
+    @classmethod
+    def create_federated_user(
+        cls,
+        username: str,
+        email: str,
+        *,
+        is_admin: bool = False,
+        confirmed: bool = True,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> "UserBuiltin":
+        """Create and persist a passwordless/federated user (sync)."""
+        user = cls._new_federated_user(
+            username, email, is_admin=is_admin, confirmed=confirmed, metadata=metadata
+        )
+        return user.save_sync()
+
+    @classmethod
+    async def create_federated_user_async(
+        cls,
+        username: str,
+        email: str,
+        *,
+        is_admin: bool = False,
+        confirmed: bool = True,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> "UserBuiltin":
+        """Create and persist a passwordless/federated user (async)."""
+        user = cls._new_federated_user(
+            username, email, is_admin=is_admin, confirmed=confirmed, metadata=metadata
+        )
+        return await user.save()
+
+    @classmethod
+    def _new_federated_user(
+        cls,
+        username: str,
+        email: str,
+        *,
+        is_admin: bool,
+        confirmed: bool,
+        metadata: Optional[Dict[str, Any]],
+    ) -> "UserBuiltin":
+        if not username or not isinstance(username, str):
+            raise ValueError("username is required")
+        if not email or not isinstance(email, str):
+            raise ValueError("email is required")
+        return cls(
+            username=username,
+            email=email,
+            password_hash=None,
+            is_admin=is_admin,
+            confirmed_at=_utcnow() if confirmed else None,
+            metadata=metadata or {},
+        )
+
     def verify_password(self, password: str) -> bool:
-        """Check ``password`` against the stored hash, either format."""
+        """Check ``password`` against the stored hash, either format.
+
+        For federated users whose ``password_hash`` is ``None``, burns a
+        constant-cost :func:`security.dummy_verify` before returning ``False``
+        so timing does not reveal whether an account has a local password.
+        """
+        if not self.password_hash:
+            security.dummy_verify()
+            return False
         return security.verify_password(password, self.password_hash, self.salt)
 
     def password_needs_rehash(self) -> bool:
         """True when the stored hash predates the current parameters."""
+        if not self.password_hash:
+            return False
         return security.password_needs_rehash(self.password_hash)
 
     def _apply_new_password(self, new_password: str) -> None:
@@ -1102,6 +1171,10 @@ class SecurityEvent(Document):
         "role_created", "role_updated", "role_deleted",
         "role_assigned", "role_revoked",
         "permission_denied", "scope_denied",
+        # Decoupled identities & sessions (v0.3.0)
+        "identity_linked", "identity_unlinked",
+        "session_created", "session_rotated", "session_revoked",
+        "sessions_revoked_all",
     ]
 
     event_type = ChoiceField(choices=EVENT_TYPES, required=True, indexed=True)
@@ -1703,3 +1776,422 @@ class OrgMembership(Document):
         )
         await membership.save()
         return membership
+
+
+# --------------------------------------------------------------------------- #
+# Decoupled identities, DB-backed sessions & lockouts (v0.3.0)
+# --------------------------------------------------------------------------- #
+
+
+class UserIdentity(Document):
+    """Links an authentication provider identity to a core user record.
+
+    Providers follow a simple namespace convention: ``"local"``,
+    ``"oidc:<slug>"``, or ``"webauthn"``. ``user_id`` is a ``RecordIDField``
+    (never a ``ReferenceField``) so pluggable ``UserBuiltin`` subclasses keep
+    working.
+    """
+
+    user_id = RecordIDField(required=True, indexed=True)
+    provider = StringField(required=True, indexed=True)
+    provider_subject = StringField(required=True, indexed=True)
+    #: Deterministic uniqueness key: ``"<provider>|<provider_subject>"``.
+    identity_key = StringField(required=True, indexed=True, unique=True)
+    email = StringField(indexed=True)
+    email_verified = BooleanField(default=False)
+    provider_data = DictField(default=dict)
+    last_used_at = DateTimeField()
+    created_at = DateTimeField(default=_utcnow)
+    updated_at = DateTimeField(default=_utcnow)
+
+    class Meta:
+        collection = "user_identities"
+
+    @staticmethod
+    def build_identity_key(provider: str, provider_subject: str) -> str:
+        clean_provider = security.normalise_scope(provider)
+        if not clean_provider:
+            raise ValueError("provider must be a non-empty identifier without spaces")
+        if not isinstance(provider_subject, str) or not provider_subject.strip():
+            raise ValueError("provider_subject must be a non-empty string")
+        return f"{clean_provider}|{provider_subject.strip()}"
+
+    @classmethod
+    def _build(
+        cls,
+        user_id: Any,
+        provider: str,
+        provider_subject: str,
+        *,
+        email: Optional[str] = None,
+        email_verified: bool = False,
+        provider_data: Optional[Dict[str, Any]] = None,
+    ) -> "UserIdentity":
+        canonical_user = security.canonical_record_id(user_id)
+        if not canonical_user:
+            raise ValueError(f"invalid user_id {user_id!r}")
+        clean_provider = security.normalise_scope(provider)
+        key = cls.build_identity_key(clean_provider, provider_subject)
+        return cls(
+            user_id=canonical_user,
+            provider=clean_provider,
+            provider_subject=provider_subject.strip(),
+            identity_key=key,
+            email=email.strip().lower() if isinstance(email, str) and email.strip() else None,
+            email_verified=bool(email_verified),
+            provider_data=security.redact(provider_data or {}),
+        )
+
+    @classmethod
+    def create(
+        cls,
+        user_id: Any,
+        provider: str,
+        provider_subject: str,
+        *,
+        email: Optional[str] = None,
+        email_verified: bool = False,
+        provider_data: Optional[Dict[str, Any]] = None,
+    ) -> "UserIdentity":
+        """Create and persist a provider identity (sync)."""
+        ident = cls._build(
+            user_id,
+            provider,
+            provider_subject,
+            email=email,
+            email_verified=email_verified,
+            provider_data=provider_data,
+        )
+        ident.save_sync()
+        return ident
+
+    @classmethod
+    async def create_async(
+        cls,
+        user_id: Any,
+        provider: str,
+        provider_subject: str,
+        *,
+        email: Optional[str] = None,
+        email_verified: bool = False,
+        provider_data: Optional[Dict[str, Any]] = None,
+    ) -> "UserIdentity":
+        """Create and persist a provider identity (async)."""
+        ident = cls._build(
+            user_id,
+            provider,
+            provider_subject,
+            email=email,
+            email_verified=email_verified,
+            provider_data=provider_data,
+        )
+        await ident.save()
+        return ident
+
+
+class UserSession(Document):
+    """Revocable DB-backed session with sliding idle TTL and absolute TTL cap.
+
+    Only the domain-separated keyed digest ``token_hash`` is persisted; the
+    raw session bearer token is returned once at issuance or rotation and
+    never exposed by :meth:`to_dict`.
+    """
+
+    #: Public, non-secret identifier for session listing and revocation.
+    session_id = StringField(
+        default=lambda: str(uuid.uuid4()), indexed=True, unique=True
+    )
+    #: Keyed HMAC-SHA256 digest of the opaque bearer token. Never exposed.
+    token_hash = StringField(required=True, indexed=True, unique=True)
+    user_id = RecordIDField(required=True, indexed=True)
+    org_id = RecordIDField(indexed=True)
+
+    auth_method = StringField(default="local")
+    mfa_verified = BooleanField(default=False)
+    is_active = BooleanField(default=True, indexed=True)
+
+    idle_ttl_seconds = IntField(default=1800)
+    expires_at = DateTimeField(required=True, indexed=True)
+    absolute_expires_at = DateTimeField(required=True, indexed=True)
+    last_seen_at = DateTimeField(default=_utcnow)
+    revoked_at = DateTimeField()
+    revoked_reason = StringField()
+
+    ip_address = IPAddressField()
+    user_agent = StringField()
+    metadata = DictField(default=dict)
+    created_at = DateTimeField(default=_utcnow)
+    updated_at = DateTimeField(default=_utcnow)
+
+    class Meta:
+        collection = "user_sessions"
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialise the session without its token digest."""
+        return {
+            key: value
+            for key, value in super().to_dict().items()
+            if key != "token_hash"
+        }
+
+    @classmethod
+    def _issue(
+        cls,
+        user_id: Any,
+        *,
+        org_id: Optional[Any] = None,
+        auth_method: str = "local",
+        mfa_verified: bool = False,
+        idle_ttl: int = 1800,
+        absolute_ttl: int = 86400 * 7,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        app_secret: Optional[str] = None,
+    ) -> Tuple["UserSession", str]:
+        canonical_user = security.canonical_record_id(user_id)
+        if not canonical_user:
+            raise ValueError(f"invalid user_id {user_id!r}")
+        idle_s = int(idle_ttl)
+        abs_s = int(absolute_ttl)
+        if idle_s <= 0:
+            raise ValueError("idle_ttl must be positive")
+        if abs_s <= 0:
+            raise ValueError("absolute_ttl must be positive")
+        now = _utcnow()
+        absolute_exp = now + timedelta(seconds=abs_s)
+        sliding_exp = min(now + timedelta(seconds=idle_s), absolute_exp)
+        raw_token = security.generate_session_token()
+        session = cls(
+            token_hash=security.hash_session_token(raw_token, app_secret=app_secret),
+            user_id=canonical_user,
+            org_id=security.canonical_record_id(org_id),
+            auth_method=auth_method or "local",
+            mfa_verified=bool(mfa_verified),
+            is_active=True,
+            idle_ttl_seconds=idle_s,
+            expires_at=sliding_exp,
+            absolute_expires_at=absolute_exp,
+            last_seen_at=now,
+            ip_address=security.safe_ip_address(ip_address),
+            user_agent=(user_agent or None),
+            metadata=security.redact(metadata or {}),
+        )
+        return session, raw_token
+
+    @classmethod
+    def create(
+        cls,
+        user_id: Any,
+        *,
+        org_id: Optional[Any] = None,
+        auth_method: str = "local",
+        mfa_verified: bool = False,
+        idle_ttl: int = 1800,
+        absolute_ttl: int = 86400 * 7,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        app_secret: Optional[str] = None,
+    ) -> Tuple["UserSession", str]:
+        """Issue and persist a session (sync). Returns ``(session, raw_token)``."""
+        session, raw_token = cls._issue(
+            user_id,
+            org_id=org_id,
+            auth_method=auth_method,
+            mfa_verified=mfa_verified,
+            idle_ttl=idle_ttl,
+            absolute_ttl=absolute_ttl,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            metadata=metadata,
+            app_secret=app_secret,
+        )
+        session.save_sync()
+        return session, raw_token
+
+    @classmethod
+    async def create_async(
+        cls,
+        user_id: Any,
+        *,
+        org_id: Optional[Any] = None,
+        auth_method: str = "local",
+        mfa_verified: bool = False,
+        idle_ttl: int = 1800,
+        absolute_ttl: int = 86400 * 7,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        app_secret: Optional[str] = None,
+    ) -> Tuple["UserSession", str]:
+        """Issue and persist a session (async). Returns ``(session, raw_token)``."""
+        session, raw_token = cls._issue(
+            user_id,
+            org_id=org_id,
+            auth_method=auth_method,
+            mfa_verified=mfa_verified,
+            idle_ttl=idle_ttl,
+            absolute_ttl=absolute_ttl,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            metadata=metadata,
+            app_secret=app_secret,
+        )
+        await session.save()
+        return session, raw_token
+
+    def is_usable(self, *, now: Optional[datetime] = None) -> bool:
+        """True when this session is active, unrevoked, and unexpired."""
+        if not self.is_active or self.revoked_at is not None:
+            return False
+        if self.expires_at is None or self.absolute_expires_at is None:
+            return False
+        current = now or _utcnow()
+        if current >= _as_utc(self.expires_at):
+            return False
+        if current >= _as_utc(self.absolute_expires_at):
+            return False
+        return True
+
+    def _apply_touch(
+        self,
+        *,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> None:
+        now = _utcnow()
+        idle_s = max(1, int(self.idle_ttl_seconds or 1800))
+        abs_exp = _as_utc(self.absolute_expires_at)
+        self.last_seen_at = now
+        self.expires_at = min(now + timedelta(seconds=idle_s), abs_exp)
+        if ip_address is not None:
+            safe_ip = security.safe_ip_address(ip_address)
+            if safe_ip is not None:
+                self.ip_address = safe_ip
+        if user_agent is not None:
+            self.user_agent = user_agent or None
+        self.updated_at = now
+
+    def _apply_rotation(
+        self,
+        *,
+        app_secret: Optional[str] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> str:
+        raw_token = security.generate_session_token()
+        self.token_hash = security.hash_session_token(
+            raw_token, app_secret=app_secret
+        )
+        self._apply_touch(ip_address=ip_address, user_agent=user_agent)
+        return raw_token
+
+    def rotate(
+        self,
+        *,
+        app_secret: Optional[str] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> str:
+        """Replace the session's bearer token in place (sync)."""
+        raw_token = self._apply_rotation(
+            app_secret=app_secret, ip_address=ip_address, user_agent=user_agent
+        )
+        self.save_sync()
+        return raw_token
+
+    async def rotate_async(
+        self,
+        *,
+        app_secret: Optional[str] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> str:
+        """Replace the session's bearer token in place (async)."""
+        raw_token = self._apply_rotation(
+            app_secret=app_secret, ip_address=ip_address, user_agent=user_agent
+        )
+        await self.save()
+        return raw_token
+
+    def _apply_revoke(self, reason: Optional[str] = None) -> None:
+        now = _utcnow()
+        self.is_active = False
+        self.revoked_at = now
+        if reason is not None:
+            self.revoked_reason = reason
+        self.updated_at = now
+
+    def revoke(self, *, reason: Optional[str] = None) -> None:
+        """Revoke this session permanently (sync)."""
+        self._apply_revoke(reason)
+        self.save_sync()
+
+    async def revoke_async(self, *, reason: Optional[str] = None) -> None:
+        """Revoke this session permanently (async)."""
+        self._apply_revoke(reason)
+        await self.save()
+
+    @classmethod
+    def verify_token(
+        cls,
+        session_token: str,
+        *,
+        app_secret: Optional[str] = None,
+        touch: bool = True,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Optional["UserSession"]:
+        """Look up and validate a presented session token (sync)."""
+        if not session_token or not isinstance(session_token, str):
+            return None
+        digest = security.hash_session_token(session_token, app_secret=app_secret)
+        session = cls.objects.filter_sync(token_hash=digest).first_sync()
+        if session is None or not session.is_usable():
+            return None
+        if touch:
+            session._apply_touch(ip_address=ip_address, user_agent=user_agent)
+            session.save_sync()
+        return session
+
+    @classmethod
+    async def verify_token_async(
+        cls,
+        session_token: str,
+        *,
+        app_secret: Optional[str] = None,
+        touch: bool = True,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Optional["UserSession"]:
+        """Look up and validate a presented session token (async)."""
+        if not session_token or not isinstance(session_token, str):
+            return None
+        digest = security.hash_session_token(session_token, app_secret=app_secret)
+        session = await cls.objects.filter(token_hash=digest).first()
+        if session is None or not session.is_usable():
+            return None
+        if touch:
+            session._apply_touch(ip_address=ip_address, user_agent=user_agent)
+            await session.save()
+        return session
+
+
+class LockoutRecord(Document):
+    """Shared DB-backed brute-force lockout counter keyed by identifier hash.
+
+    Replaces process-local ``_MEMORY_ATTEMPTS`` across multi-worker
+    deployments for both known and unknown login identifiers. Raw usernames
+    and emails are never persisted; ``identifier_key`` holds a non-reversible
+    SHA-256 fingerprint.
+    """
+
+    identifier_key = StringField(required=True, indexed=True, unique=True)
+    attempts = IntField(default=0)
+    last_failed_at = DateTimeField()
+    locked_until = DateTimeField()
+    updated_at = DateTimeField(default=_utcnow)
+
+    class Meta:
+        collection = "auth_lockouts"
