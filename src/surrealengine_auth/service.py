@@ -26,7 +26,7 @@ import hashlib
 import os
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Type
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Type, Union
 
 from surrealengine.context import get_active_connection
 from surrealengine.exceptions import DoesNotExist
@@ -43,6 +43,7 @@ from .models import (
     OrgMembership,
     Role,
     SecurityEvent,
+    ServiceAccount,
     TOTPManager,
     User,
     UserBuiltin,
@@ -404,6 +405,10 @@ class SurrealEngineAuth:
                 default_sender=os.environ.get(
                     "SMTP_SENDER", "noreply@example.com"
                 ),
+                templates_dir=os.environ.get("SMTP_TEMPLATES_DIR") or None,
+                timeout=int(os.environ.get("SMTP_TIMEOUT", "30")),
+                app_name=os.environ.get("SMTP_APP_NAME", "SurrealEngine Auth"),
+                reply_to=os.environ.get("SMTP_REPLY_TO") or None,
             )
         return cls._email_service
 
@@ -442,12 +447,18 @@ class SurrealEngineAuth:
         return resolved
 
     @classmethod
-    def configure_app_secret(cls, secret: Optional[str] = None) -> str:
-        """Set the secret used to key API key digests.
+    def configure_app_secret(
+        cls,
+        secret: Optional[str] = None,
+        *,
+        secondary_secrets: Optional[Sequence[str]] = None,
+    ) -> str:
+        """Set the primary (and optional secondary rotation) secrets for digests.
 
-        Shares the token secret when you have nothing specific in mind. An
-        application secret makes stored key digests unusable to an attacker
-        who obtains the ``api_keys`` table but not the secret.
+        Shares the token secret when you have nothing specific in mind. Passing
+        ``secondary_secrets`` enables zero-downtime secret rotation: newly
+        issued keys use the primary secret, while verification checks the
+        primary secret first and then each secondary secret.
         """
         resolved = secret or os.environ.get("SURREALENGINE_AUTH_SECRET")
         if not resolved:
@@ -457,13 +468,20 @@ class SurrealEngineAuth:
         cls._app_secret = resolved
         # Keyed digests are written and compared in different layers; both read
         # the secret from here so they cannot disagree.
-        security.AppSecretConfig.configure(resolved)
+        security.AppSecretConfig.configure(
+            resolved, secondary_secrets=secondary_secrets
+        )
         return resolved
 
     @classmethod
     def get_app_secret(cls) -> Optional[str]:
-        """Return the secret currently used to key API key digests."""
+        """Return the primary secret currently used to key API key digests."""
         return cls._app_secret
+
+    @classmethod
+    def get_secondary_app_secrets(cls) -> Tuple[str, ...]:
+        """Return secondary secrets accepted during zero-downtime key rotation."""
+        return security.AppSecretConfig.secondary_secrets
 
     @classmethod
     def setup_database(cls) -> None:
@@ -482,6 +500,7 @@ class SurrealEngineAuth:
             UserIdentity,
             UserSession,
             LockoutRecord,
+            ServiceAccount,
         ):
             _converge_table_sync(model)
             model.create_indexes_sync()
@@ -502,6 +521,7 @@ class SurrealEngineAuth:
             UserIdentity,
             UserSession,
             LockoutRecord,
+            ServiceAccount,
         ):
             await _converge_table_async(model)
             await model.create_indexes()
@@ -1192,8 +1212,155 @@ class SurrealEngineAuth:
     # API key authentication
     # ------------------------------------------------------------------ #
 
+    @staticmethod
+    def _api_key_actor_info(
+        principal: Union[UserBuiltin, ServiceAccount],
+    ) -> Tuple[str, Any, str, Optional[str]]:
+        if isinstance(principal, ServiceAccount):
+            return (
+                "service_account",
+                principal.id,
+                principal.name,
+                security.canonical_record_id(principal.org_id),
+            )
+        return ("user", principal.id, principal.username, None)
+
+    @staticmethod
+    def _evaluate_api_key_policy(
+        key: APIKey,
+        principal: Union[UserBuiltin, ServiceAccount],
+        *,
+        key_org_id: Optional[str],
+        requested_org_supplied: bool,
+        requested_org: Optional[Organization],
+        bound_org: Optional[Organization],
+        membership: Optional[OrgMembership],
+        ip_address: Optional[str],
+        required_scopes: Optional[Sequence[str]],
+    ) -> Tuple[Optional[str], Optional[Tuple[str, str, Dict[str, Any]]]]:
+        """Evaluate IP, tenant, membership, and scope policies for an API key.
+
+        Returns ``(resolved_org_id, denial)`` where ``denial`` is ``None`` on
+        success or ``(event_type, message, details)`` when access is refused.
+        """
+        _, _, actor_name, _ = SurrealEngineAuth._api_key_actor_info(principal)
+        resolved_org_id = key_org_id
+
+        if not key.allows_ip(ip_address):
+            return resolved_org_id, (
+                "api_key_ip_denied",
+                "API key is not permitted from this IP address",
+                {
+                    "actor": actor_name,
+                    "api_key_id": key.key_id,
+                    "key_prefix": key.key_prefix,
+                },
+            )
+
+        effective_org: Optional[Organization] = None
+        if requested_org_supplied:
+            if requested_org is None or not requested_org.is_active:
+                target_id = (
+                    security.canonical_record_id(requested_org.id)
+                    if requested_org
+                    else resolved_org_id
+                )
+                return target_id, (
+                    "permission_denied",
+                    "Organization is not active",
+                    {
+                        "actor": actor_name,
+                        "api_key_id": key.key_id,
+                        "reason": "Organization not found or inactive",
+                    },
+                )
+            req_org_id = security.canonical_record_id(requested_org.id)
+            if key_org_id is not None and key_org_id != req_org_id:
+                return req_org_id, (
+                    "permission_denied",
+                    "API key is bound to a different organization",
+                    {
+                        "actor": actor_name,
+                        "api_key_id": key.key_id,
+                        "reason": "API key is bound to a different organization",
+                    },
+                )
+            effective_org = requested_org
+            resolved_org_id = req_org_id
+        elif key_org_id is not None:
+            if bound_org is None or not bound_org.is_active:
+                return key_org_id, (
+                    "permission_denied",
+                    "Organization is not active",
+                    {
+                        "actor": actor_name,
+                        "api_key_id": key.key_id,
+                        "reason": "Bound organization is inactive",
+                    },
+                )
+            effective_org = bound_org
+
+        if effective_org is not None and isinstance(principal, UserBuiltin):
+            if membership is None or not membership.is_active:
+                return resolved_org_id, (
+                    "permission_denied",
+                    "User is not an active member of this organization",
+                    {
+                        "username": principal.username,
+                        "api_key_id": key.key_id,
+                        "reason": "Key owner is not an active member of organization",
+                    },
+                )
+
+        if required_scopes:
+            missing = security.missing_scopes(key.scopes or [], required_scopes)
+            if missing:
+                return resolved_org_id, (
+                    "scope_denied",
+                    "API key missing required scope(s): " + ", ".join(missing),
+                    {
+                        "actor": actor_name,
+                        "api_key_id": key.key_id,
+                        "missing_scopes": missing,
+                    },
+                )
+
+        return resolved_org_id, None
+
     @classmethod
-    def authenticate_with_api_key(
+    def _load_api_key_principal_sync(
+        cls, key: APIKey
+    ) -> Tuple[Optional[Union[UserBuiltin, ServiceAccount]], str, str]:
+        if key.service_account_id is not None:
+            sa = ServiceAccount.objects.get_sync(
+                id=key.service_account_id, allow_none=True
+            )
+            if sa is None or not sa.is_active:
+                return None, "service_account", "Service account missing or inactive"
+            return sa, "service_account", ""
+        user = cls._user_class.objects.get_sync(id=key.user, allow_none=True)
+        if user is None or not user.is_active:
+            return None, "user", "Key owner missing or inactive"
+        return user, "user", ""
+
+    @classmethod
+    async def _load_api_key_principal_async(
+        cls, key: APIKey
+    ) -> Tuple[Optional[Union[UserBuiltin, ServiceAccount]], str, str]:
+        if key.service_account_id is not None:
+            sa = await ServiceAccount.objects.get(
+                id=key.service_account_id, allow_none=True
+            )
+            if sa is None or not sa.is_active:
+                return None, "service_account", "Service account missing or inactive"
+            return sa, "service_account", ""
+        user = await cls._user_class.objects.get(id=key.user, allow_none=True)
+        if user is None or not user.is_active:
+            return None, "user", "Key owner missing or inactive"
+        return user, "user", ""
+
+    @classmethod
+    def authenticate_api_key_context(
         cls,
         api_key: str,
         ip_address: Optional[str] = None,
@@ -1201,22 +1368,13 @@ class SurrealEngineAuth:
         *,
         required_scopes: Optional[Sequence[str]] = None,
         org_id: Optional[Any] = None,
-    ) -> UserBuiltin:
-        """Authenticate with an API key (sync).
-
-        Args:
-            api_key: The bare UUID4 key as returned at creation time.
-            required_scopes: Optional iterable of scopes the key must satisfy
-                (supports wildcard matching via :func:`security.has_scopes`).
-            org_id: Optional tenant context (:class:`Organization`, record ID,
-                or slug). When provided, the organization must be active and
-                the key owner must hold an active membership.
-
-        Raises:
-            AuthenticationError: unknown, revoked, or expired key.
-            PermissionDenied: missing required scopes or tenant membership.
-        """
-        key = APIKey.verify_key(api_key, app_secret=cls.get_app_secret())
+    ) -> Tuple[Union[UserBuiltin, ServiceAccount], APIKey]:
+        """Authenticate an API key and return ``(principal, api_key)`` (sync)."""
+        key = APIKey.verify_key(
+            api_key,
+            app_secret=cls.get_app_secret(),
+            secondary_secrets=cls.get_secondary_app_secrets(),
+        )
         if key is None:
             SecurityEvent.log_event(
                 event_type="api_key_authentication_failed",
@@ -1229,76 +1387,204 @@ class SurrealEngineAuth:
             )
             raise AuthenticationError("Invalid API key")
 
-        user = cls._user_class.objects.get_sync(id=key.user, allow_none=True)
-        if user is None or not user.is_active:
+        principal, actor_type, failure_reason = cls._load_api_key_principal_sync(key)
+        if principal is None:
             SecurityEvent.log_event(
+                event_type="api_key_authentication_failed",
+                actor_type=actor_type,
+                ip_address=ip_address,
+                user_agent=user_agent,
+                details={
+                    "key_fp": security.fingerprint(api_key),
+                    "reason": failure_reason,
+                },
+            )
+            raise AuthenticationError("Invalid API key")
+
+        _, actor_id, actor_name, principal_org_id = cls._api_key_actor_info(principal)
+        key_org_id = security.canonical_record_id(key.org_id) or principal_org_id
+        requested_org = cls._resolve_org_sync(org_id) if org_id is not None else None
+        bound_org = (
+            Organization.objects.get_sync(id=key_org_id, allow_none=True)
+            if (org_id is None and key_org_id is not None)
+            else None
+        )
+        effective_org = requested_org if org_id is not None else bound_org
+        membership = (
+            cls.get_org_membership(effective_org, principal)
+            if (
+                effective_org is not None
+                and effective_org.is_active
+                and isinstance(principal, UserBuiltin)
+            )
+            else None
+        )
+
+        resolved_org_id, denial = cls._evaluate_api_key_policy(
+            key,
+            principal,
+            key_org_id=key_org_id,
+            requested_org_supplied=(org_id is not None),
+            requested_org=requested_org,
+            bound_org=bound_org,
+            membership=membership,
+            ip_address=ip_address,
+            required_scopes=required_scopes,
+        )
+        if denial is not None:
+            event_type, message, details = denial
+            SecurityEvent.log_event(
+                event_type=event_type,
+                user_id=actor_id,
+                org_id=resolved_org_id,
+                actor_type=actor_type,
+                ip_address=ip_address,
+                user_agent=user_agent,
+                details=details,
+            )
+            raise PermissionDenied(message)
+
+        SecurityEvent.log_event(
+            event_type="api_key_authentication_succeeded",
+            user_id=actor_id,
+            org_id=resolved_org_id,
+            actor_type=actor_type,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={
+                "username": actor_name,
+                "api_key_id": key.key_id,
+                "key_prefix": key.key_prefix,
+            },
+        )
+        return principal, key
+
+    @classmethod
+    async def authenticate_api_key_context_async(
+        cls,
+        api_key: str,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+        *,
+        required_scopes: Optional[Sequence[str]] = None,
+        org_id: Optional[Any] = None,
+    ) -> Tuple[Union[UserBuiltin, ServiceAccount], APIKey]:
+        """Authenticate an API key and return ``(principal, api_key)`` (async)."""
+        key = await APIKey.verify_key_async(
+            api_key,
+            app_secret=cls.get_app_secret(),
+            secondary_secrets=cls.get_secondary_app_secrets(),
+        )
+        if key is None:
+            await SecurityEvent.log_event_async(
                 event_type="api_key_authentication_failed",
                 ip_address=ip_address,
                 user_agent=user_agent,
                 details={
                     "key_fp": security.fingerprint(api_key),
-                    "reason": "Key owner missing or inactive",
+                    "reason": "Unknown, revoked, or expired API key",
                 },
             )
             raise AuthenticationError("Invalid API key")
 
-        resolved_org_id: Optional[str] = None
-        if org_id is not None:
-            org = cls._resolve_org_sync(org_id)
-            resolved_org_id = security.canonical_record_id(org.id) if org else None
-            membership = (
-                cls.get_org_membership(org, user)
-                if (org is not None and org.is_active)
-                else None
+        principal, actor_type, failure_reason = (
+            await cls._load_api_key_principal_async(key)
+        )
+        if principal is None:
+            await SecurityEvent.log_event_async(
+                event_type="api_key_authentication_failed",
+                actor_type=actor_type,
+                ip_address=ip_address,
+                user_agent=user_agent,
+                details={
+                    "key_fp": security.fingerprint(api_key),
+                    "reason": failure_reason,
+                },
             )
-            if membership is None or not membership.is_active:
-                SecurityEvent.log_event(
-                    event_type="permission_denied",
-                    user_id=user.id,
-                    org_id=resolved_org_id,
-                    actor_type="user",
-                    ip_address=ip_address,
-                    user_agent=user_agent,
-                    details={
-                        "username": user.username,
-                        "api_key_id": key.key_id,
-                        "reason": "Key owner is not an active member of organization",
-                    },
-                )
-                raise PermissionDenied(
-                    "User is not an active member of this organization"
-                )
+            raise AuthenticationError("Invalid API key")
 
-        if required_scopes:
-            missing = security.missing_scopes(key.scopes or [], required_scopes)
-            if missing:
-                SecurityEvent.log_event(
-                    event_type="scope_denied",
-                    user_id=user.id,
-                    org_id=resolved_org_id,
-                    actor_type="user",
-                    ip_address=ip_address,
-                    user_agent=user_agent,
-                    details={
-                        "username": user.username,
-                        "api_key_id": key.key_id,
-                        "missing_scopes": missing,
-                    },
-                )
-                raise PermissionDenied(
-                    "API key missing required scope(s): " + ", ".join(missing)
-                )
+        _, actor_id, actor_name, principal_org_id = cls._api_key_actor_info(principal)
+        key_org_id = security.canonical_record_id(key.org_id) or principal_org_id
+        requested_org = (
+            await cls._resolve_org_async(org_id) if org_id is not None else None
+        )
+        bound_org = (
+            await Organization.objects.get(id=key_org_id, allow_none=True)
+            if (org_id is None and key_org_id is not None)
+            else None
+        )
+        effective_org = requested_org if org_id is not None else bound_org
+        membership = (
+            await cls.get_org_membership_async(effective_org, principal)
+            if (
+                effective_org is not None
+                and effective_org.is_active
+                and isinstance(principal, UserBuiltin)
+            )
+            else None
+        )
 
-        SecurityEvent.log_event(
+        resolved_org_id, denial = cls._evaluate_api_key_policy(
+            key,
+            principal,
+            key_org_id=key_org_id,
+            requested_org_supplied=(org_id is not None),
+            requested_org=requested_org,
+            bound_org=bound_org,
+            membership=membership,
+            ip_address=ip_address,
+            required_scopes=required_scopes,
+        )
+        if denial is not None:
+            event_type, message, details = denial
+            await SecurityEvent.log_event_async(
+                event_type=event_type,
+                user_id=actor_id,
+                org_id=resolved_org_id,
+                actor_type=actor_type,
+                ip_address=ip_address,
+                user_agent=user_agent,
+                details=details,
+            )
+            raise PermissionDenied(message)
+
+        await SecurityEvent.log_event_async(
             event_type="api_key_authentication_succeeded",
-            user_id=user.id,
+            user_id=actor_id,
             org_id=resolved_org_id,
-            actor_type="user",
+            actor_type=actor_type,
             ip_address=ip_address,
             user_agent=user_agent,
-            details={"username": user.username, "api_key_id": key.key_id},
+            details={
+                "username": actor_name,
+                "api_key_id": key.key_id,
+                "key_prefix": key.key_prefix,
+            },
         )
-        return user
+        return principal, key
+
+    @classmethod
+    def authenticate_with_api_key(
+        cls,
+        api_key: str,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+        *,
+        required_scopes: Optional[Sequence[str]] = None,
+        org_id: Optional[Any] = None,
+    ) -> Union[UserBuiltin, ServiceAccount]:
+        """Authenticate with an API key (sync).
+
+        Returns the owning :class:`UserBuiltin` or :class:`ServiceAccount`.
+        """
+        principal, _ = cls.authenticate_api_key_context(
+            api_key,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            required_scopes=required_scopes,
+            org_id=org_id,
+        )
+        return principal
 
     @classmethod
     async def authenticate_with_api_key_async(
@@ -1309,93 +1595,16 @@ class SurrealEngineAuth:
         *,
         required_scopes: Optional[Sequence[str]] = None,
         org_id: Optional[Any] = None,
-    ) -> UserBuiltin:
+    ) -> Union[UserBuiltin, ServiceAccount]:
         """Authenticate with an API key (async). See the sync variant."""
-        key = await APIKey.verify_key_async(
-            api_key, app_secret=cls.get_app_secret()
-        )
-        if key is None:
-            await SecurityEvent.log_event_async(
-                event_type="api_key_authentication_failed",
-                ip_address=ip_address,
-                user_agent=user_agent,
-                details={
-                    "key_fp": security.fingerprint(api_key),
-                    "reason": "Unknown, revoked, or expired API key",
-                },
-            )
-            raise AuthenticationError("Invalid API key")
-
-        user = await cls._user_class.objects.get(id=key.user, allow_none=True)
-        if user is None or not user.is_active:
-            await SecurityEvent.log_event_async(
-                event_type="api_key_authentication_failed",
-                ip_address=ip_address,
-                user_agent=user_agent,
-                details={
-                    "key_fp": security.fingerprint(api_key),
-                    "reason": "Key owner missing or inactive",
-                },
-            )
-            raise AuthenticationError("Invalid API key")
-
-        resolved_org_id: Optional[str] = None
-        if org_id is not None:
-            org = await cls._resolve_org_async(org_id)
-            resolved_org_id = security.canonical_record_id(org.id) if org else None
-            membership = (
-                await cls.get_org_membership_async(org, user)
-                if (org is not None and org.is_active)
-                else None
-            )
-            if membership is None or not membership.is_active:
-                await SecurityEvent.log_event_async(
-                    event_type="permission_denied",
-                    user_id=user.id,
-                    org_id=resolved_org_id,
-                    actor_type="user",
-                    ip_address=ip_address,
-                    user_agent=user_agent,
-                    details={
-                        "username": user.username,
-                        "api_key_id": key.key_id,
-                        "reason": "Key owner is not an active member of organization",
-                    },
-                )
-                raise PermissionDenied(
-                    "User is not an active member of this organization"
-                )
-
-        if required_scopes:
-            missing = security.missing_scopes(key.scopes or [], required_scopes)
-            if missing:
-                await SecurityEvent.log_event_async(
-                    event_type="scope_denied",
-                    user_id=user.id,
-                    org_id=resolved_org_id,
-                    actor_type="user",
-                    ip_address=ip_address,
-                    user_agent=user_agent,
-                    details={
-                        "username": user.username,
-                        "api_key_id": key.key_id,
-                        "missing_scopes": missing,
-                    },
-                )
-                raise PermissionDenied(
-                    "API key missing required scope(s): " + ", ".join(missing)
-                )
-
-        await SecurityEvent.log_event_async(
-            event_type="api_key_authentication_succeeded",
-            user_id=user.id,
-            org_id=resolved_org_id,
-            actor_type="user",
+        principal, _ = await cls.authenticate_api_key_context_async(
+            api_key,
             ip_address=ip_address,
             user_agent=user_agent,
-            details={"username": user.username, "api_key_id": key.key_id},
+            required_scopes=required_scopes,
+            org_id=org_id,
         )
-        return user
+        return principal
 
     # ------------------------------------------------------------------ #
     # API key management
@@ -1411,26 +1620,48 @@ class SurrealEngineAuth:
         metadata: Optional[Dict[str, Any]] = None,
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
+        *,
+        org_id: Optional[Any] = None,
+        allowed_ips: Optional[Iterable[str]] = None,
+        key_prefix: Optional[str] = security.DEFAULT_API_KEY_PREFIX,
     ) -> Dict[str, Any]:
         """Create an API key for ``user`` (sync).
 
         The returned dict has a ``key`` (public fields) and ``api_key``
         (plaintext, shown once).
         """
+        resolved_org_id: Optional[str] = None
+        if org_id is not None:
+            org = cls._resolve_org_sync(org_id)
+            if org is None or not org.is_active:
+                raise PermissionDenied("Organization is not active")
+            membership = cls.get_org_membership(org, user)
+            if membership is None or not membership.is_active:
+                raise PermissionDenied(
+                    "User is not an active member of this organization"
+                )
+            resolved_org_id = security.canonical_record_id(org.id)
+
         result = user.create_api_key(
             name=name,
             expires_in_days=expires_in_days,
             scopes=scopes,
             metadata=metadata,
+            org_id=resolved_org_id,
+            allowed_ips=allowed_ips,
+            key_prefix=key_prefix,
         )
         SecurityEvent.log_event(
             event_type="api_key_created",
             user_id=user.id,
+            org_id=resolved_org_id,
+            actor_type="user",
             ip_address=ip_address,
             user_agent=user_agent,
             details={
                 "username": user.username,
                 "api_key_id": result["key"]["key_id"],
+                "key_prefix": result["key"].get("key_prefix"),
                 "api_key_name": name,
             },
         )
@@ -1446,22 +1677,44 @@ class SurrealEngineAuth:
         metadata: Optional[Dict[str, Any]] = None,
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
+        *,
+        org_id: Optional[Any] = None,
+        allowed_ips: Optional[Iterable[str]] = None,
+        key_prefix: Optional[str] = security.DEFAULT_API_KEY_PREFIX,
     ) -> Dict[str, Any]:
         """Create an API key for ``user`` (async)."""
+        resolved_org_id: Optional[str] = None
+        if org_id is not None:
+            org = await cls._resolve_org_async(org_id)
+            if org is None or not org.is_active:
+                raise PermissionDenied("Organization is not active")
+            membership = await cls.get_org_membership_async(org, user)
+            if membership is None or not membership.is_active:
+                raise PermissionDenied(
+                    "User is not an active member of this organization"
+                )
+            resolved_org_id = security.canonical_record_id(org.id)
+
         result = await user.create_api_key_async(
             name=name,
             expires_in_days=expires_in_days,
             scopes=scopes,
             metadata=metadata,
+            org_id=resolved_org_id,
+            allowed_ips=allowed_ips,
+            key_prefix=key_prefix,
         )
         await SecurityEvent.log_event_async(
             event_type="api_key_created",
             user_id=user.id,
+            org_id=resolved_org_id,
+            actor_type="user",
             ip_address=ip_address,
             user_agent=user_agent,
             details={
                 "username": user.username,
                 "api_key_id": result["key"]["key_id"],
+                "key_prefix": result["key"].get("key_prefix"),
                 "api_key_name": name,
             },
         )
@@ -1744,6 +1997,35 @@ class SurrealEngineAuth:
         }
     )
 
+    @staticmethod
+    def _apply_user_updates(
+        user: UserBuiltin,
+        kwargs: Dict[str, Any],
+        *,
+        password_changed: bool,
+    ) -> List[str]:
+        old_email = getattr(user, "email", None)
+        updated_fields: List[str] = []
+        for key, value in kwargs.items():
+            if key not in ("ip_address", "user_agent") and hasattr(user, key):
+                setattr(user, key, value)
+                updated_fields.append(key)
+
+        if "email" in updated_fields and getattr(user, "email", None) != old_email:
+            # An email address is only trusted after confirmation; changing it
+            # must not carry the old confirmation or an emailed 2FA code forward.
+            user.confirmed_at = None
+            user.confirmation_token_jti = None
+            user.confirmation_token_expires_at = None
+            user.tf_email_code_hash = None
+            user.tf_email_code_expires_at = None
+            user.tf_email_code_attempts = 0
+
+        if password_changed:
+            updated_fields.append("password")
+        user.updated_at = _utcnow()
+        return updated_fields
+
     @classmethod
     def update_user(
         cls,
@@ -1764,26 +2046,9 @@ class SurrealEngineAuth:
         if password is not None:
             user.update_password(password)
 
-        old_email = getattr(user, "email", None)
-        updated_fields: List[str] = []
-        for key, value in kwargs.items():
-            if key not in ("ip_address", "user_agent") and hasattr(user, key):
-                setattr(user, key, value)
-                updated_fields.append(key)
-
-        if "email" in updated_fields and getattr(user, "email", None) != old_email:
-            # An email address is only trusted after confirmation; changing it
-            # must not carry the old confirmation or an emailed 2FA code forward.
-            user.confirmed_at = None
-            user.confirmation_token_jti = None
-            user.confirmation_token_expires_at = None
-            user.tf_email_code_hash = None
-            user.tf_email_code_expires_at = None
-            user.tf_email_code_attempts = 0
-
-        if password is not None:
-            updated_fields.append("password")
-        user.updated_at = _utcnow()
+        updated_fields = cls._apply_user_updates(
+            user, kwargs, password_changed=password is not None
+        )
         user.save_sync()
 
         SecurityEvent.log_event(
@@ -1822,26 +2087,9 @@ class SurrealEngineAuth:
         if password is not None:
             await user.update_password_async(password)
 
-        old_email = getattr(user, "email", None)
-        updated_fields: List[str] = []
-        for key, value in kwargs.items():
-            if key not in ("ip_address", "user_agent") and hasattr(user, key):
-                setattr(user, key, value)
-                updated_fields.append(key)
-
-        if "email" in updated_fields and getattr(user, "email", None) != old_email:
-            # An email address is only trusted after confirmation; changing it
-            # must not carry the old confirmation or an emailed 2FA code forward.
-            user.confirmed_at = None
-            user.confirmation_token_jti = None
-            user.confirmation_token_expires_at = None
-            user.tf_email_code_hash = None
-            user.tf_email_code_expires_at = None
-            user.tf_email_code_attempts = 0
-
-        if password is not None:
-            updated_fields.append("password")
-        user.updated_at = _utcnow()
+        updated_fields = cls._apply_user_updates(
+            user, kwargs, password_changed=password is not None
+        )
         await user.save()
 
         await SecurityEvent.log_event_async(
@@ -2184,15 +2432,55 @@ class SurrealEngineAuth:
         base_url: str,
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
+        *,
+        expires_in: Optional[int] = None,
     ) -> bool:
         """Email a signed confirmation link (sync).
 
         Issuing a new token invalidates any previously sent link.
         """
-        token = user.generate_confirmation_token()
+        ttl = (
+            user.confirmation_token_expires_in
+            if expires_in is None
+            else int(expires_in)
+        )
+        token = user.generate_confirmation_token(expires_in=ttl)
         link = f"{base_url.rstrip('/')}/confirm-email/{token}"
-        result = cls.get_email_service().send_confirmation_email_sync(user, link)
+        result = cls.get_email_service().send_confirmation_email_sync(
+            user, link, expires_in=ttl
+        )
         SecurityEvent.log_event(
+            event_type="confirmation_email_sent" if result
+            else "confirmation_email_send_failed",
+            user_id=user.id,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"username": user.username, "email": user.email},
+        )
+        return result
+
+    @classmethod
+    async def send_confirmation_email_async(
+        cls,
+        user: User,
+        base_url: str,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+        *,
+        expires_in: Optional[int] = None,
+    ) -> bool:
+        """Email a signed confirmation link (async)."""
+        ttl = (
+            user.confirmation_token_expires_in
+            if expires_in is None
+            else int(expires_in)
+        )
+        token = await user.generate_confirmation_token_async(expires_in=ttl)
+        link = f"{base_url.rstrip('/')}/confirm-email/{token}"
+        result = await cls.get_email_service().send_confirmation_email(
+            user, link, expires_in=ttl
+        )
+        await SecurityEvent.log_event_async(
             event_type="confirmation_email_sent" if result
             else "confirmation_email_send_failed",
             user_id=user.id,
@@ -2214,7 +2502,12 @@ class SurrealEngineAuth:
         Raises:
             AuthenticationError: invalid, expired, or already-used token.
         """
-        user = User.verify_confirmation_token(token)
+        target_cls = (
+            cls._user_class
+            if hasattr(cls._user_class, "verify_confirmation_token")
+            else User
+        )
+        user = target_cls.verify_confirmation_token(token)
         if user is None:
             SecurityEvent.log_event(
                 event_type="email_confirmation_failed",
@@ -2225,6 +2518,38 @@ class SurrealEngineAuth:
             raise AuthenticationError("Invalid confirmation token")
 
         SecurityEvent.log_event(
+            event_type="email_confirmed",
+            user_id=user.id,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"username": user.username},
+        )
+        return user
+
+    @classmethod
+    async def confirm_email_async(
+        cls,
+        token: str,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> User:
+        """Redeem a confirmation token (async)."""
+        target_cls = (
+            cls._user_class
+            if hasattr(cls._user_class, "verify_confirmation_token_async")
+            else User
+        )
+        user = await target_cls.verify_confirmation_token_async(token)
+        if user is None:
+            await SecurityEvent.log_event_async(
+                event_type="email_confirmation_failed",
+                ip_address=ip_address,
+                user_agent=user_agent,
+                details={"reason": "Invalid, expired, or already-used token"},
+            )
+            raise AuthenticationError("Invalid confirmation token")
+
+        await SecurityEvent.log_event_async(
             event_type="email_confirmed",
             user_id=user.id,
             ip_address=ip_address,
@@ -2246,15 +2571,31 @@ class SurrealEngineAuth:
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Enrol a 2FA method (sync).
-
-        Supports ``authenticator`` and ``email``. ``sms`` is rejected rather
-        than silently accepted, which 0.1.x did while having no delivery path
-        at all.
-        """
+        """Enrol a 2FA method (sync)."""
         previous = user.tf_primary_method
         result = user.setup_two_factor(method, phone_number)
         SecurityEvent.log_event(
+            event_type="two_factor_enabled",
+            user_id=user.id,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"username": user.username, "previous_method": previous},
+        )
+        return result
+
+    @classmethod
+    async def setup_two_factor_async(
+        cls,
+        user: User,
+        method: str,
+        phone_number: Optional[str] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Enrol a 2FA method (async)."""
+        previous = user.tf_primary_method
+        result = await user.setup_two_factor_async(method, phone_number)
+        await SecurityEvent.log_event_async(
             event_type="two_factor_enabled",
             user_id=user.id,
             ip_address=ip_address,
@@ -2284,6 +2625,26 @@ class SurrealEngineAuth:
         return ok
 
     @classmethod
+    async def verify_two_factor_async(
+        cls,
+        user: User,
+        code: str,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> bool:
+        """Verify a 2FA code or recovery code (async). Single-use."""
+        ok = await user.verify_two_factor_async(code)
+        await SecurityEvent.log_event_async(
+            event_type="two_factor_verified" if ok
+            else "two_factor_verification_failed",
+            user_id=user.id,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"username": user.username, "method": user.tf_primary_method},
+        )
+        return ok
+
+    @classmethod
     def disable_two_factor(
         cls,
         user: User,
@@ -2293,6 +2654,23 @@ class SurrealEngineAuth:
         """Disable 2FA and discard its secrets (sync)."""
         user.disable_two_factor()
         SecurityEvent.log_event(
+            event_type="two_factor_disabled",
+            user_id=user.id,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"username": user.username},
+        )
+
+    @classmethod
+    async def disable_two_factor_async(
+        cls,
+        user: User,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> None:
+        """Disable 2FA and discard its secrets (async)."""
+        await user.disable_two_factor_async()
+        await SecurityEvent.log_event_async(
             event_type="two_factor_disabled",
             user_id=user.id,
             ip_address=ip_address,
@@ -2499,13 +2877,15 @@ class SurrealEngineAuth:
     ) -> UserBuiltin:
         """Password plus 2FA (sync).
 
+        Enforces both authenticator (TOTP) and email 2FA when configured.
+
         Raises:
             AuthenticationError: bad password, or 2FA is enabled and the code
                 is wrong.
         """
         user = cls.authenticate(username_or_email, password, ip_address, user_agent)
 
-        if not (user.totp_secret and user.tf_primary_method):
+        if not user.tf_primary_method:
             return user
 
         if user.verify_two_factor(code):
@@ -2519,6 +2899,46 @@ class SurrealEngineAuth:
             return user
 
         SecurityEvent.log_event(
+            event_type="two_factor_authentication_failed",
+            user_id=user.id,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={
+                "username": user.username,
+                "method": user.tf_primary_method,
+                "reason": "Invalid code",
+            },
+        )
+        raise AuthenticationError("Invalid two-factor code")
+
+    @classmethod
+    async def authenticate_with_two_factor_async(
+        cls,
+        username_or_email: str,
+        password: str,
+        code: str,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> UserBuiltin:
+        """Password plus 2FA (async)."""
+        user = await cls.authenticate_async(
+            username_or_email, password, ip_address, user_agent
+        )
+
+        if not user.tf_primary_method:
+            return user
+
+        if await user.verify_two_factor_async(code):
+            await SecurityEvent.log_event_async(
+                event_type="two_factor_authentication_succeeded",
+                user_id=user.id,
+                ip_address=ip_address,
+                user_agent=user_agent,
+                details={"username": user.username, "method": user.tf_primary_method},
+            )
+            return user
+
+        await SecurityEvent.log_event_async(
             event_type="two_factor_authentication_failed",
             user_id=user.id,
             ip_address=ip_address,
@@ -2564,6 +2984,31 @@ class SurrealEngineAuth:
         return result
 
     @classmethod
+    async def send_passwordless_login_link_async(
+        cls,
+        user: User,
+        base_url: str,
+        expires_in: int = 3600,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> bool:
+        """Email a single-use login link (async)."""
+        token = await user.generate_login_token_async(expires_in)
+        link = f"{base_url.rstrip('/')}/login/{token}"
+        result = await cls.get_email_service().send_passwordless_login_link(
+            user, link, expires_in=expires_in
+        )
+        await SecurityEvent.log_event_async(
+            event_type="passwordless_login_link_sent" if result
+            else "passwordless_login_link_send_failed",
+            user_id=user.id,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"username": user.username, "email": user.email},
+        )
+        return result
+
+    @classmethod
     def authenticate_with_login_token(
         cls,
         token: str,
@@ -2575,7 +3020,12 @@ class SurrealEngineAuth:
         Raises:
             AuthenticationError: invalid, expired, or already-used token.
         """
-        user = User.verify_login_token(token)
+        target_cls = (
+            cls._user_class
+            if hasattr(cls._user_class, "verify_login_token")
+            else User
+        )
+        user = target_cls.verify_login_token(token)
         if user is None:
             SecurityEvent.log_event(
                 event_type="passwordless_login_failed",
@@ -2586,6 +3036,38 @@ class SurrealEngineAuth:
             raise AuthenticationError("Invalid or expired login token")
 
         SecurityEvent.log_event(
+            event_type="passwordless_login_succeeded",
+            user_id=user.id,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"username": user.username, "email": user.email},
+        )
+        return user
+
+    @classmethod
+    async def authenticate_with_login_token_async(
+        cls,
+        token: str,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> User:
+        """Redeem a passwordless login token (async)."""
+        target_cls = (
+            cls._user_class
+            if hasattr(cls._user_class, "verify_login_token_async")
+            else User
+        )
+        user = await target_cls.verify_login_token_async(token)
+        if user is None:
+            await SecurityEvent.log_event_async(
+                event_type="passwordless_login_failed",
+                ip_address=ip_address,
+                user_agent=user_agent,
+                details={"reason": "Invalid or expired token"},
+            )
+            raise AuthenticationError("Invalid or expired login token")
+
+        await SecurityEvent.log_event_async(
             event_type="passwordless_login_succeeded",
             user_id=user.id,
             ip_address=ip_address,
@@ -4743,6 +5225,589 @@ class SurrealEngineAuth:
             )
         except Exception:
             return 0
+
+    # ------------------------------------------------------------------ #
+    # Service accounts (machine identities)
+    # ------------------------------------------------------------------ #
+
+    @classmethod
+    def create_service_account(
+        cls,
+        name: str,
+        *,
+        org_id: Optional[Any] = None,
+        description: Optional[str] = None,
+        roles: Optional[Iterable[str]] = None,
+        scopes: Optional[Iterable[str]] = None,
+        created_by: Optional[Any] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> ServiceAccount:
+        """Create a machine identity (sync)."""
+        resolved_org_id: Optional[str] = None
+        if org_id is not None:
+            org = cls._resolve_org_sync(org_id)
+            if org is None or not org.is_active:
+                raise ValueError(f"organization not found or inactive: {org_id!r}")
+            resolved_org_id = security.canonical_record_id(org.id)
+        creator_id = cls._resolve_user_id(created_by) if created_by is not None else None
+        try:
+            sa = ServiceAccount.create(
+                name,
+                org_id=resolved_org_id,
+                description=description,
+                roles=roles,
+                scopes=scopes,
+                created_by=creator_id,
+                metadata=metadata,
+            )
+        except Exception as exc:
+            if _is_unique_violation(exc):
+                raise ValueError(
+                    f"service account {name!r} already exists in this scope"
+                ) from exc
+            raise
+        SecurityEvent.log_event(
+            event_type="service_account_created",
+            user_id=creator_id or sa.id,
+            org_id=resolved_org_id,
+            actor_type="user" if creator_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={
+                "service_account_id": security.canonical_record_id(sa.id),
+                "name": sa.name,
+                "scopes": sa.scopes,
+                "roles": sa.roles,
+            },
+        )
+        return sa
+
+    @classmethod
+    async def create_service_account_async(
+        cls,
+        name: str,
+        *,
+        org_id: Optional[Any] = None,
+        description: Optional[str] = None,
+        roles: Optional[Iterable[str]] = None,
+        scopes: Optional[Iterable[str]] = None,
+        created_by: Optional[Any] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> ServiceAccount:
+        """Create a machine identity (async)."""
+        resolved_org_id: Optional[str] = None
+        if org_id is not None:
+            org = await cls._resolve_org_async(org_id)
+            if org is None or not org.is_active:
+                raise ValueError(f"organization not found or inactive: {org_id!r}")
+            resolved_org_id = security.canonical_record_id(org.id)
+        creator_id = cls._resolve_user_id(created_by) if created_by is not None else None
+        try:
+            sa = await ServiceAccount.create_async(
+                name,
+                org_id=resolved_org_id,
+                description=description,
+                roles=roles,
+                scopes=scopes,
+                created_by=creator_id,
+                metadata=metadata,
+            )
+        except Exception as exc:
+            if _is_unique_violation(exc):
+                raise ValueError(
+                    f"service account {name!r} already exists in this scope"
+                ) from exc
+            raise
+        await SecurityEvent.log_event_async(
+            event_type="service_account_created",
+            user_id=creator_id or sa.id,
+            org_id=resolved_org_id,
+            actor_type="user" if creator_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={
+                "service_account_id": security.canonical_record_id(sa.id),
+                "name": sa.name,
+                "scopes": sa.scopes,
+                "roles": sa.roles,
+            },
+        )
+        return sa
+
+    @classmethod
+    def get_service_account(
+        cls, account_id_or_name: Any, *, org_id: Optional[Any] = None
+    ) -> Optional[ServiceAccount]:
+        """Look up a service account by record ID or ``(name, org_id)`` (sync)."""
+        if isinstance(account_id_or_name, ServiceAccount):
+            if account_id_or_name.id is None:
+                return account_id_or_name
+            return ServiceAccount.objects.get_sync(
+                id=account_id_or_name.id, allow_none=True
+            )
+        canonical = security.canonical_record_id(account_id_or_name)
+        if canonical:
+            found = ServiceAccount.objects.get_sync(id=canonical, allow_none=True)
+            if found is not None:
+                return found
+        if not isinstance(account_id_or_name, str):
+            return None
+        resolved_org_id: Optional[str] = None
+        if org_id is not None:
+            org = cls._resolve_org_sync(org_id)
+            if org is None:
+                return None
+            resolved_org_id = security.canonical_record_id(org.id)
+        try:
+            key = ServiceAccount.build_account_key(account_id_or_name, resolved_org_id)
+        except ValueError:
+            return None
+        return ServiceAccount.objects.filter_sync(account_key=key).first_sync()
+
+    @classmethod
+    async def get_service_account_async(
+        cls, account_id_or_name: Any, *, org_id: Optional[Any] = None
+    ) -> Optional[ServiceAccount]:
+        """Look up a service account by record ID or ``(name, org_id)`` (async)."""
+        if isinstance(account_id_or_name, ServiceAccount):
+            if account_id_or_name.id is None:
+                return account_id_or_name
+            return await ServiceAccount.objects.get(
+                id=account_id_or_name.id, allow_none=True
+            )
+        canonical = security.canonical_record_id(account_id_or_name)
+        if canonical:
+            found = await ServiceAccount.objects.get(id=canonical, allow_none=True)
+            if found is not None:
+                return found
+        if not isinstance(account_id_or_name, str):
+            return None
+        resolved_org_id: Optional[str] = None
+        if org_id is not None:
+            org = await cls._resolve_org_async(org_id)
+            if org is None:
+                return None
+            resolved_org_id = security.canonical_record_id(org.id)
+        try:
+            key = ServiceAccount.build_account_key(account_id_or_name, resolved_org_id)
+        except ValueError:
+            return None
+        return await ServiceAccount.objects.filter(account_key=key).first()
+
+    @staticmethod
+    def _apply_service_account_updates(
+        sa: ServiceAccount,
+        description: Any,
+        roles: Optional[Iterable[str]],
+        scopes: Optional[Iterable[str]],
+        metadata: Optional[Dict[str, Any]],
+    ) -> List[str]:
+        updated: List[str] = []
+        if description is not _UNSET:
+            sa.description = description
+            updated.append("description")
+        if roles is not None:
+            seen = set()
+            clean_r: List[str] = []
+            for r in roles:
+                norm = security.normalise_scope(r)
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    clean_r.append(norm)
+            sa.roles = clean_r
+            updated.append("roles")
+        if scopes is not None:
+            seen = set()
+            clean_s: List[str] = []
+            for s in scopes:
+                norm = security.normalise_scope(s)
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    clean_s.append(norm)
+            sa.scopes = clean_s
+            updated.append("scopes")
+        if metadata is not None:
+            sa.metadata = metadata
+            updated.append("metadata")
+        sa.updated_at = _utcnow()
+        return updated
+
+    @classmethod
+    def update_service_account(
+        cls,
+        service_account: ServiceAccount,
+        *,
+        description: Any = _UNSET,
+        roles: Optional[Iterable[str]] = None,
+        scopes: Optional[Iterable[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> ServiceAccount:
+        """Update service account attributes (sync)."""
+        updated = cls._apply_service_account_updates(
+            service_account, description, roles, scopes, metadata
+        )
+        service_account.save_sync()
+        SecurityEvent.log_event(
+            event_type="service_account_updated",
+            user_id=actor_user_id or service_account.id,
+            org_id=service_account.org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"name": service_account.name, "updated_fields": updated},
+        )
+        return service_account
+
+    @classmethod
+    async def update_service_account_async(
+        cls,
+        service_account: ServiceAccount,
+        *,
+        description: Any = _UNSET,
+        roles: Optional[Iterable[str]] = None,
+        scopes: Optional[Iterable[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> ServiceAccount:
+        """Update service account attributes (async)."""
+        updated = cls._apply_service_account_updates(
+            service_account, description, roles, scopes, metadata
+        )
+        await service_account.save()
+        await SecurityEvent.log_event_async(
+            event_type="service_account_updated",
+            user_id=actor_user_id or service_account.id,
+            org_id=service_account.org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"name": service_account.name, "updated_fields": updated},
+        )
+        return service_account
+
+    @classmethod
+    def deactivate_service_account(
+        cls,
+        service_account: ServiceAccount,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> ServiceAccount:
+        """Deactivate a service account and revoke all of its API keys (sync)."""
+        revoked: List[str] = []
+        for key in service_account.get_active_api_keys():
+            key.revoke()
+            revoked.append(key.key_id)
+        service_account.is_active = False
+        service_account.updated_at = _utcnow()
+        service_account.save_sync()
+        SecurityEvent.log_event(
+            event_type="service_account_deactivated",
+            user_id=actor_user_id or service_account.id,
+            org_id=service_account.org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"name": service_account.name, "revoked_api_keys": revoked},
+        )
+        return service_account
+
+    @classmethod
+    async def deactivate_service_account_async(
+        cls,
+        service_account: ServiceAccount,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> ServiceAccount:
+        """Deactivate a service account and revoke all of its API keys (async)."""
+        revoked: List[str] = []
+        for key in await service_account.get_active_api_keys_async():
+            await key.revoke_async()
+            revoked.append(key.key_id)
+        service_account.is_active = False
+        service_account.updated_at = _utcnow()
+        await service_account.save()
+        await SecurityEvent.log_event_async(
+            event_type="service_account_deactivated",
+            user_id=actor_user_id or service_account.id,
+            org_id=service_account.org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"name": service_account.name, "revoked_api_keys": revoked},
+        )
+        return service_account
+
+    @classmethod
+    def activate_service_account(
+        cls,
+        service_account: ServiceAccount,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> ServiceAccount:
+        """Reactivate a service account (sync)."""
+        service_account.is_active = True
+        service_account.updated_at = _utcnow()
+        service_account.save_sync()
+        SecurityEvent.log_event(
+            event_type="service_account_activated",
+            user_id=actor_user_id or service_account.id,
+            org_id=service_account.org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"name": service_account.name},
+        )
+        return service_account
+
+    @classmethod
+    async def activate_service_account_async(
+        cls,
+        service_account: ServiceAccount,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> ServiceAccount:
+        """Reactivate a service account (async)."""
+        service_account.is_active = True
+        service_account.updated_at = _utcnow()
+        await service_account.save()
+        await SecurityEvent.log_event_async(
+            event_type="service_account_activated",
+            user_id=actor_user_id or service_account.id,
+            org_id=service_account.org_id,
+            actor_type="user" if actor_user_id else "system",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={"name": service_account.name},
+        )
+        return service_account
+
+    @classmethod
+    def list_service_accounts(
+        cls, *, org_id: Optional[Any] = None, active_only: bool = True
+    ) -> List[ServiceAccount]:
+        """List service accounts (global or for ``org_id``) (sync)."""
+        resolved_org_id: Optional[str] = None
+        if org_id is not None:
+            org = cls._resolve_org_sync(org_id)
+            if org is None:
+                return []
+            resolved_org_id = security.canonical_record_id(org.id)
+        accounts = list(ServiceAccount.objects.all_sync())
+        result: List[ServiceAccount] = []
+        for sa in accounts:
+            if active_only and not sa.is_active:
+                continue
+            sa_org = security.canonical_record_id(sa.org_id)
+            if org_id is not None:
+                if sa_org == resolved_org_id:
+                    result.append(sa)
+            elif sa_org is None:
+                result.append(sa)
+        return result
+
+    @classmethod
+    async def list_service_accounts_async(
+        cls, *, org_id: Optional[Any] = None, active_only: bool = True
+    ) -> List[ServiceAccount]:
+        """List service accounts (global or for ``org_id``) (async)."""
+        resolved_org_id: Optional[str] = None
+        if org_id is not None:
+            org = await cls._resolve_org_async(org_id)
+            if org is None:
+                return []
+            resolved_org_id = security.canonical_record_id(org.id)
+        accounts = list(await ServiceAccount.objects.all())
+        result: List[ServiceAccount] = []
+        for sa in accounts:
+            if active_only and not sa.is_active:
+                continue
+            sa_org = security.canonical_record_id(sa.org_id)
+            if org_id is not None:
+                if sa_org == resolved_org_id:
+                    result.append(sa)
+            elif sa_org is None:
+                result.append(sa)
+        return result
+
+    @staticmethod
+    def _validate_service_account_key_scopes(
+        service_account: ServiceAccount, scopes: Optional[List[str]]
+    ) -> List[str]:
+        if not service_account.is_active:
+            raise PermissionDenied("Cannot issue API key for inactive service account")
+        if scopes is None:
+            return list(service_account.scopes) if service_account.scopes else ["read"]
+        if service_account.scopes:
+            disallowed = security.missing_scopes(service_account.scopes, scopes)
+            if disallowed:
+                raise PermissionDenied(
+                    "Requested scope(s) exceed service account grant: "
+                    + ", ".join(disallowed)
+                )
+        return list(scopes)
+
+    @classmethod
+    def create_service_account_api_key(
+        cls,
+        service_account: ServiceAccount,
+        name: str,
+        *,
+        expires_in_days: int = 365,
+        scopes: Optional[List[str]] = None,
+        allowed_ips: Optional[Iterable[str]] = None,
+        key_prefix: Optional[str] = "sea_sa",
+        metadata: Optional[Dict[str, Any]] = None,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Issue an API key owned by ``service_account`` (sync)."""
+        resolved_scopes = cls._validate_service_account_key_scopes(
+            service_account, scopes
+        )
+        result = service_account.create_api_key(
+            name=name,
+            expires_in_days=expires_in_days,
+            scopes=resolved_scopes,
+            metadata=metadata,
+            allowed_ips=allowed_ips,
+            key_prefix=key_prefix,
+        )
+        SecurityEvent.log_event(
+            event_type="api_key_created",
+            user_id=actor_user_id or service_account.id,
+            org_id=service_account.org_id,
+            actor_type="user" if actor_user_id else "service_account",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={
+                "service_account": service_account.name,
+                "api_key_id": result["key"]["key_id"],
+                "key_prefix": result["key"].get("key_prefix"),
+                "api_key_name": name,
+            },
+        )
+        return result
+
+    @classmethod
+    async def create_service_account_api_key_async(
+        cls,
+        service_account: ServiceAccount,
+        name: str,
+        *,
+        expires_in_days: int = 365,
+        scopes: Optional[List[str]] = None,
+        allowed_ips: Optional[Iterable[str]] = None,
+        key_prefix: Optional[str] = "sea_sa",
+        metadata: Optional[Dict[str, Any]] = None,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Issue an API key owned by ``service_account`` (async)."""
+        resolved_scopes = cls._validate_service_account_key_scopes(
+            service_account, scopes
+        )
+        result = await service_account.create_api_key_async(
+            name=name,
+            expires_in_days=expires_in_days,
+            scopes=resolved_scopes,
+            metadata=metadata,
+            allowed_ips=allowed_ips,
+            key_prefix=key_prefix,
+        )
+        await SecurityEvent.log_event_async(
+            event_type="api_key_created",
+            user_id=actor_user_id or service_account.id,
+            org_id=service_account.org_id,
+            actor_type="user" if actor_user_id else "service_account",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            details={
+                "service_account": service_account.name,
+                "api_key_id": result["key"]["key_id"],
+                "key_prefix": result["key"].get("key_prefix"),
+                "api_key_name": name,
+            },
+        )
+        return result
+
+    @classmethod
+    def revoke_service_account_api_key(
+        cls,
+        service_account: ServiceAccount,
+        key_id: str,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> bool:
+        """Revoke one of ``service_account``'s API keys (sync)."""
+        needle = str(key_id)
+        for key in service_account.get_api_keys():
+            if str(key.id) == needle or key.key_id == needle:
+                key.revoke()
+                SecurityEvent.log_event(
+                    event_type="api_key_revoked",
+                    user_id=actor_user_id or service_account.id,
+                    org_id=service_account.org_id,
+                    actor_type="user" if actor_user_id else "service_account",
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                    details={
+                        "service_account": service_account.name,
+                        "api_key_id": key.key_id,
+                    },
+                )
+                return True
+        return False
+
+    @classmethod
+    async def revoke_service_account_api_key_async(
+        cls,
+        service_account: ServiceAccount,
+        key_id: str,
+        *,
+        actor_user_id: Optional[Any] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> bool:
+        """Revoke one of ``service_account``'s API keys (async)."""
+        needle = str(key_id)
+        for key in await service_account.get_api_keys_async():
+            if str(key.id) == needle or key.key_id == needle:
+                await key.revoke_async()
+                await SecurityEvent.log_event_async(
+                    event_type="api_key_revoked",
+                    user_id=actor_user_id or service_account.id,
+                    org_id=service_account.org_id,
+                    actor_type="user" if actor_user_id else "service_account",
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                    details={
+                        "service_account": service_account.name,
+                        "api_key_id": key.key_id,
+                    },
+                )
+                return True
+        return False
 
 
 #: Failure counters for identifiers with no user record, keyed by fingerprint.

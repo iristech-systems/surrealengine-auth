@@ -1,0 +1,13 @@
+Hello {{ user.username }},
+
+Security alert for your {{ app_name | default('SurrealEngine Auth') }} account: {{ event_summary }}.
+{% if ip_address %}
+IP address: {{ ip_address }}{% endif %}{% if user_agent %}
+Device / Client: {{ user_agent }}{% endif %}{% if action_url %}
+
+Review your account security: {{ action_url }}{% endif %}
+
+If this was you, no further action is needed. If you do not recognize this activity, change your password and revoke active sessions immediately.
+
+---
+This is an automated message.{% if support_email %} Need help? Contact {{ support_email }}.{% else %} Please do not reply to this email.{% endif %}

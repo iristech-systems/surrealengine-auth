@@ -85,7 +85,9 @@ class TestApiKeys:
 
     def test_digest_is_deterministic(self):
         key = security.generate_api_key()
-        assert security.hash_api_key(key) == security.hash_api_key(key)
+        first = security.hash_api_key(key)
+        second = security.hash_api_key(key)
+        assert first == second
 
     def test_digest_does_not_contain_the_key(self):
         key = security.generate_api_key()

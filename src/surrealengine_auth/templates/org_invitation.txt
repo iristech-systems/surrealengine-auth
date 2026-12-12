@@ -1,0 +1,12 @@
+{% if inviter_name %}{{ inviter_name }} has invited you{% else %}You have been invited{% endif %} to join {{ organization_name }}{% if role_name %} as {{ role_name }}{% endif %}.
+
+Accept the invitation by visiting:
+
+{{ invite_link }}
+{% if expires_minutes %}
+This invitation will expire in {{ expires_minutes }} minute{{ '' if expires_minutes == 1 else 's' }}.
+{% endif %}
+If you weren't expecting this invitation, you can safely ignore this email.
+
+---
+This is an automated message from {{ app_name | default('SurrealEngine Auth') }}.{% if support_email %} Need help? Contact {{ support_email }}.{% else %} Please do not reply to this email.{% endif %}

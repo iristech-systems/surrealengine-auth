@@ -1,10 +1,12 @@
 Hello {{ user.username }},
 
-Thank you for registering. Please confirm your email address by visiting the following link:
+Thank you for registering with {{ app_name | default('SurrealEngine Auth') }}. Please confirm your email address by visiting the following link:
 
 {{ confirmation_link }}
-
+{% if expires_minutes %}
+This link will expire in {{ expires_minutes }} minute{{ '' if expires_minutes == 1 else 's' }}.
+{% endif %}
 If you didn't register for an account, you can safely ignore this email.
 
 ---
-This is an automated message. Please do not reply to this email.
+This is an automated message.{% if support_email %} Need help? Contact {{ support_email }}.{% else %} Please do not reply to this email.{% endif %}

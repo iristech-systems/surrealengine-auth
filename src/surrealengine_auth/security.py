@@ -45,11 +45,16 @@ __all__ = [
     "verify_password",
     "password_needs_rehash",
     "dummy_verify",
+    "DEFAULT_API_KEY_PREFIX",
     "generate_api_key",
+    "generate_prefixed_api_key",
     "hash_api_key",
+    "api_key_digests",
     "generate_session_token",
     "hash_session_token",
     "AppSecretConfig",
+    "normalise_ip_allowlist",
+    "ip_in_allowlist",
     "constant_time_equals",
     "constant_time_contains",
     "generate_token",
@@ -229,40 +234,92 @@ def dummy_verify() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def generate_api_key() -> str:
+DEFAULT_API_KEY_PREFIX = "sea_live"
+_KEY_PREFIX_RE = re.compile(r"^[a-z][a-z0-9_]{1,23}$")
+
+
+def generate_prefixed_api_key(
+    prefix: str = DEFAULT_API_KEY_PREFIX,
+) -> Tuple[str, str]:
+    """Generate a prefixed high-entropy API key ``(key_prefix, raw_key)``.
+
+    Format: ``<prefix>_<8-hex-short-id>_<64-hex-256bit-secret>``.
+    ``key_prefix`` is ``<prefix>_<short_id>`` (safe to display and index).
+    """
+    if not isinstance(prefix, str) or not _KEY_PREFIX_RE.match(prefix):
+        raise ValueError(
+            f"invalid API key prefix {prefix!r}; expected 2-24 lowercase "
+            "alphanumeric/underscore chars starting with a letter"
+        )
+    short_id = secrets.token_hex(4)
+    secret_part = secrets.token_hex(32)
+    key_prefix = f"{prefix}_{short_id}"
+    return key_prefix, f"{key_prefix}_{secret_part}"
+
+
+def generate_api_key(*, prefix: Optional[str] = None) -> str:
     """Generate an API key.
 
-    The key is a bare UUID4 string, which is what callers present to
-    ``authenticate_with_api_key``. UUID4 carries 122 random bits, which is
-    ample for a bearer credential provided it is never logged and not stored
-    in the clear.
+    When ``prefix`` is ``None`` (v0.2.x default), returns a bare UUID4 string
+    (122 random bits). When ``prefix`` is provided, returns a prefixed
+    256-bit key (``<prefix>_<short_id>_<secret>``).
     """
+    if prefix is not None:
+        return generate_prefixed_api_key(prefix)[1]
     import uuid
 
     return str(uuid.uuid4())
 
 
 class _AppSecretConfig:
-    """Holds the secret that keys API key digests.
+    """Holds the primary and optional secondary secrets that key digests.
 
     Single source of truth on purpose. Keying is applied when a digest is
     *written* and again when it is *compared*, and those two calls live in
     different layers -- issuance is a model, verification goes through the
-    service facade. When the secret was carried as a parameter, a caller that
-    forgot it produced a digest that could never be verified: keys silently
-    stopped working the moment an app secret was configured.
+    service facade. Secondary secrets allow zero-downtime secret rotation:
+    new digests always use the primary secret, while verification checks the
+    primary secret first and then each secondary secret.
     """
 
     def __init__(self) -> None:
         self._secret: Optional[str] = None
+        self._secondary_secrets: Tuple[str, ...] = ()
 
-    def configure(self, secret: Optional[str]) -> Optional[str]:
+    def configure(
+        self,
+        secret: Optional[str],
+        *,
+        secondary_secrets: Optional[Sequence[str]] = None,
+    ) -> Optional[str]:
         self._secret = secret or None
+        if secondary_secrets is not None:
+            cleaned: List[str] = []
+            for item in secondary_secrets:
+                if item and isinstance(item, str) and item != self._secret and item not in cleaned:
+                    cleaned.append(item)
+            self._secondary_secrets = tuple(cleaned)
+        elif secret is None:
+            self._secondary_secrets = ()
         return self._secret
 
     @property
     def secret(self) -> Optional[str]:
         return self._secret
+
+    @property
+    def secondary_secrets(self) -> Tuple[str, ...]:
+        return self._secondary_secrets
+
+    @property
+    def all_secrets(self) -> Tuple[str, ...]:
+        secrets_list: List[str] = []
+        if self._secret:
+            secrets_list.append(self._secret)
+        for item in self._secondary_secrets:
+            if item and item not in secrets_list:
+                secrets_list.append(item)
+        return tuple(secrets_list)
 
 
 AppSecretConfig = _AppSecretConfig()
@@ -287,6 +344,33 @@ def hash_api_key(api_key: str, *, app_secret: Optional[str] = None) -> str:
     if key:
         return hmac.new(key.encode("utf-8"), raw, hashlib.sha256).hexdigest()
     return hashlib.sha256(raw).hexdigest()
+
+
+def api_key_digests(
+    api_key: str,
+    *,
+    app_secret: Optional[str] = None,
+    secondary_secrets: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """Return ordered candidate digests for ``api_key`` across active secrets.
+
+    Always puts the primary secret's digest first (or unkeyed SHA-256 when no
+    primary secret is configured), followed by digests under any configured
+    secondary rotation secrets.
+    """
+    primary = app_secret or AppSecretConfig.secret
+    secondaries = (
+        secondary_secrets
+        if secondary_secrets is not None
+        else AppSecretConfig.secondary_secrets
+    )
+    digests: List[str] = [hash_api_key(api_key, app_secret=primary)]
+    for sec in secondaries or ():
+        if sec and isinstance(sec, str) and sec != primary:
+            digest = hash_api_key(api_key, app_secret=sec)
+            if digest not in digests:
+                digests.append(digest)
+    return digests
 
 
 def generate_session_token() -> str:
@@ -563,6 +647,52 @@ def safe_ip_address(value: Optional[str]) -> Optional[str]:
         return str(ipaddress.ip_address(candidate))
     except ValueError:
         return None
+
+
+def normalise_ip_allowlist(entries: Optional[Iterable[str]]) -> List[str]:
+    """Validate and canonicalise an IP/CIDR allowlist.
+
+    Accepts single IPv4/IPv6 addresses (e.g. ``"203.0.113.7"``) or CIDR
+    ranges (e.g. ``"10.0.0.0/8"``, ``"2001:db8::/32"``).
+    """
+    seen = set()
+    result: List[str] = []
+    for raw in entries or ():
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"invalid IP/CIDR allowlist entry {raw!r}")
+        try:
+            network = ipaddress.ip_network(raw.strip(), strict=False)
+        except ValueError as exc:
+            raise ValueError(f"invalid IP/CIDR allowlist entry {raw!r}") from exc
+        canonical = str(network)
+        if canonical not in seen:
+            seen.add(canonical)
+            result.append(canonical)
+    return result
+
+
+def ip_in_allowlist(
+    ip_address: Optional[str], allowlist: Optional[Sequence[str]]
+) -> bool:
+    """Return True when ``ip_address`` is permitted by ``allowlist``.
+
+    An empty or ``None`` allowlist permits all callers. A non-empty allowlist
+    fails closed when ``ip_address`` is missing or malformed.
+    """
+    if not allowlist:
+        return True
+    cleaned = safe_ip_address(ip_address)
+    if not cleaned:
+        return False
+    addr = ipaddress.ip_address(cleaned)
+    for entry in allowlist:
+        try:
+            network = ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            continue
+        if addr.version == network.version and addr in network:
+            return True
+    return False
 
 
 def canonical_record_id(value: Any) -> Optional[str]:

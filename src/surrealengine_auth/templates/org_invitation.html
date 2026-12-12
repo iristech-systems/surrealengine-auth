@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Organization Invitation{% endblock %}
+{% block content %}
+<h1>Join {{ organization_name }}</h1>
+<p>{% if inviter_name %}{{ inviter_name }} has invited you{% else %}You have been invited{% endif %} to join <strong>{{ organization_name }}</strong>{% if role_name %} as <strong>{{ role_name }}</strong>{% endif %}.</p>
+
+<p><a href="{{ invite_link }}" class="button">Accept Invitation</a></p>
+
+<p>If the button doesn't work, copy and paste this link into your browser:</p>
+<p class="fallback">{{ invite_link }}</p>
+
+{% if expires_minutes %}
+<p>This invitation will expire in {{ expires_minutes }} minute{{ '' if expires_minutes == 1 else 's' }}.</p>
+{% endif %}
+
+<p>If you weren't expecting this invitation, you can safely ignore this email.</p>
+{% endblock %}

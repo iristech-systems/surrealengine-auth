@@ -28,7 +28,7 @@ import base64
 import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import pyotp
 import qrcode
@@ -63,6 +63,7 @@ __all__ = [
     "UserIdentity",
     "UserSession",
     "LockoutRecord",
+    "ServiceAccount",
 ]
 
 #: TOTP validity window in 30-second steps. 1 accepts the adjacent steps to
@@ -388,6 +389,10 @@ class UserBuiltin(Document):
         expires_in_days: int = 365,
         scopes: Optional[List[str]] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        org_id: Optional[Any] = None,
+        allowed_ips: Optional[Iterable[str]] = None,
+        key_prefix: Optional[str] = security.DEFAULT_API_KEY_PREFIX,
     ) -> Dict[str, Any]:
         """Create an API key (sync). The plaintext key is only in the result."""
         return APIKey.create(
@@ -396,6 +401,9 @@ class UserBuiltin(Document):
             scopes=scopes or ["read"],
             expires_at=_utcnow() + timedelta(days=expires_in_days),
             metadata=metadata or {},
+            org_id=org_id,
+            allowed_ips=allowed_ips,
+            key_prefix=key_prefix,
         )
 
     async def create_api_key_async(
@@ -404,6 +412,10 @@ class UserBuiltin(Document):
         expires_in_days: int = 365,
         scopes: Optional[List[str]] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        org_id: Optional[Any] = None,
+        allowed_ips: Optional[Iterable[str]] = None,
+        key_prefix: Optional[str] = security.DEFAULT_API_KEY_PREFIX,
     ) -> Dict[str, Any]:
         """Create an API key (async). The plaintext key is only in the result."""
         return await APIKey.create_async(
@@ -412,6 +424,9 @@ class UserBuiltin(Document):
             scopes=scopes or ["read"],
             expires_at=_utcnow() + timedelta(days=expires_in_days),
             metadata=metadata or {},
+            org_id=org_id,
+            allowed_ips=allowed_ips,
+            key_prefix=key_prefix,
         )
 
     def revoke_api_key(self, key_id: Any) -> bool:
@@ -916,6 +931,8 @@ class APIKey(Document):
 
     #: Public, non-secret identifier.
     key_id = StringField(default=lambda: str(uuid.uuid4()), indexed=True, unique=True)
+    #: Non-secret prefix + short ID for display/audit (e.g. ``sea_live_a1b2c3d4``).
+    key_prefix = StringField(indexed=True)
     #: SHA-256 (or HMAC-SHA256) digest of the key. The key itself is never stored.
     key_hash = StringField(indexed=True, unique=True)
     name = StringField(required=True, indexed=True)
@@ -929,16 +946,18 @@ class APIKey(Document):
     revoked_at = DateTimeField()
 
     scopes = ListField(StringField(), default=lambda: ["read"])
+    #: Optional IPv4/IPv6/CIDR allowlist. Empty permits any source IP.
+    allowed_ips = ListField(StringField(), default=list)
 
     # A bare record id, not a ReferenceField. The user class is pluggable via
     # SurrealEngineAuth.configure_user_class(), so no single target collection
-    # can be baked into the schema: ReferenceField emits record<user>, and
-    # issuing a key for a user in any other collection is then rejected by
-    # SurrealDB ("Couldn't coerce value for field 'user' ... Expected
-    # 'record<user>'"), so the write fails and the key is never returned. The
-    # column stays a plain record id and callers resolve the owner through the
-    # configured class.
-    user = RecordIDField(required=True, indexed=True)
+    # can be baked into the schema. Optional in v0.3.0 so machine keys can be
+    # owned by a ``ServiceAccount`` via ``service_account_id`` instead.
+    user = RecordIDField(indexed=True)
+    #: Optional owning service account for machine-to-machine API keys.
+    service_account_id = RecordIDField(indexed=True)
+    #: Optional tenant scope binding this key to a single ``Organization``.
+    org_id = RecordIDField(indexed=True)
 
     metadata = DictField(default=dict)
 
@@ -966,19 +985,39 @@ class APIKey(Document):
     @classmethod
     def _issue(
         cls,
-        user: "UserBuiltin",
+        user: Optional["UserBuiltin"],
         name: str,
         expires_at: datetime,
         scopes: Optional[List[str]],
         metadata: Optional[Dict[str, Any]],
+        *,
+        service_account: Optional["ServiceAccount"] = None,
+        org_id: Optional[Any] = None,
+        allowed_ips: Optional[Iterable[str]] = None,
+        key_prefix: Optional[str] = security.DEFAULT_API_KEY_PREFIX,
     ) -> Tuple["APIKey", str]:
-        api_key = security.generate_api_key()
+        if user is None and service_account is None:
+            raise ValueError("either user or service_account is required")
+        if key_prefix is not None:
+            stored_prefix, api_key = security.generate_prefixed_api_key(key_prefix)
+        else:
+            stored_prefix = None
+            api_key = security.generate_api_key()
+        resolved_org = org_id
+        if resolved_org is None and service_account is not None:
+            resolved_org = service_account.org_id
         key = cls(
+            key_prefix=stored_prefix,
             key_hash=security.hash_api_key(api_key),
             name=name,
-            scopes=scopes or ["read"],
+            scopes=list(scopes) if scopes else ["read"],
+            allowed_ips=security.normalise_ip_allowlist(allowed_ips),
             expires_at=expires_at,
-            user=user.id,
+            user=user.id if user is not None else None,
+            service_account_id=(
+                service_account.id if service_account is not None else None
+            ),
+            org_id=security.canonical_record_id(resolved_org),
             metadata=metadata or {},
         )
         return key, api_key
@@ -986,34 +1025,78 @@ class APIKey(Document):
     @classmethod
     def create(
         cls,
-        user: "UserBuiltin",
-        name: str,
-        expires_at: datetime,
+        user: Optional["UserBuiltin"] = None,
+        name: str = "",
+        expires_at: Optional[datetime] = None,
         scopes: Optional[List[str]] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        service_account: Optional["ServiceAccount"] = None,
+        org_id: Optional[Any] = None,
+        allowed_ips: Optional[Iterable[str]] = None,
+        key_prefix: Optional[str] = security.DEFAULT_API_KEY_PREFIX,
     ) -> Dict[str, Any]:
         """Create an API key (sync).
 
         The returned ``api_key`` is the only time the plaintext key exists;
         it is not recoverable afterwards.
         """
-        key, api_key = cls._issue(user, name, expires_at, scopes, metadata)
+        if expires_at is None:
+            expires_at = _utcnow() + timedelta(days=365)
+        key, api_key = cls._issue(
+            user,
+            name,
+            expires_at,
+            scopes,
+            metadata,
+            service_account=service_account,
+            org_id=org_id,
+            allowed_ips=allowed_ips,
+            key_prefix=key_prefix,
+        )
         key.save_sync()
-        return {"key": key.to_dict(), "user": user.to_dict(), "api_key": api_key}
+        result: Dict[str, Any] = {"key": key.to_dict(), "api_key": api_key}
+        if user is not None:
+            result["user"] = user.to_dict()
+        if service_account is not None:
+            result["service_account"] = service_account.to_dict()
+        return result
 
     @classmethod
     async def create_async(
         cls,
-        user: "UserBuiltin",
-        name: str,
-        expires_at: datetime,
+        user: Optional["UserBuiltin"] = None,
+        name: str = "",
+        expires_at: Optional[datetime] = None,
         scopes: Optional[List[str]] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        service_account: Optional["ServiceAccount"] = None,
+        org_id: Optional[Any] = None,
+        allowed_ips: Optional[Iterable[str]] = None,
+        key_prefix: Optional[str] = security.DEFAULT_API_KEY_PREFIX,
     ) -> Dict[str, Any]:
         """Create an API key (async). See :meth:`create`."""
-        key, api_key = cls._issue(user, name, expires_at, scopes, metadata)
+        if expires_at is None:
+            expires_at = _utcnow() + timedelta(days=365)
+        key, api_key = cls._issue(
+            user,
+            name,
+            expires_at,
+            scopes,
+            metadata,
+            service_account=service_account,
+            org_id=org_id,
+            allowed_ips=allowed_ips,
+            key_prefix=key_prefix,
+        )
         await key.save()
-        return {"key": key.to_dict(), "user": user.to_dict(), "api_key": api_key}
+        result: Dict[str, Any] = {"key": key.to_dict(), "api_key": api_key}
+        if user is not None:
+            result["user"] = user.to_dict()
+        if service_account is not None:
+            result["service_account"] = service_account.to_dict()
+        return result
 
     # ----------------------------------------------------------------- #
     # Verification
@@ -1044,19 +1127,33 @@ class APIKey(Document):
 
     @classmethod
     def verify_key(
-        cls, api_key: str, app_secret: Optional[str] = None
+        cls,
+        api_key: str,
+        app_secret: Optional[str] = None,
+        *,
+        secondary_secrets: Optional[Sequence[str]] = None,
     ) -> Optional["APIKey"]:
-        """Look up and validate a presented API key (sync)."""
+        """Look up and validate a presented API key (sync).
+
+        Verifies both v0.3.0 prefixed keys and legacy v0.2.x bare UUID4 keys
+        through the same keyed-digest lookup path, trying the primary app
+        secret first and then any configured secondary rotation secrets.
+        """
         if not api_key or not isinstance(api_key, str):
             return None
-        digest = cls._digest_for(api_key, app_secret)
-        try:
-            key = cls.objects.filter_sync(key_hash=digest).first_sync()
-        except Exception:  # pragma: no cover - defensive
-            from .logger import get_logger
+        key: Optional["APIKey"] = None
+        for digest in security.api_key_digests(
+            api_key, app_secret=app_secret, secondary_secrets=secondary_secrets
+        ):
+            try:
+                key = cls.objects.filter_sync(key_hash=digest).first_sync()
+            except Exception:  # pragma: no cover - defensive
+                from .logger import get_logger
 
-            get_logger().error("Error looking up API key digest")
-            return None
+                get_logger().error("Error looking up API key digest")
+                return None
+            if key is not None:
+                break
 
         key = cls._check_state(key)
         if key is None:
@@ -1067,19 +1164,28 @@ class APIKey(Document):
 
     @classmethod
     async def verify_key_async(
-        cls, api_key: str, app_secret: Optional[str] = None
+        cls,
+        api_key: str,
+        app_secret: Optional[str] = None,
+        *,
+        secondary_secrets: Optional[Sequence[str]] = None,
     ) -> Optional["APIKey"]:
         """Look up and validate a presented API key (async)."""
         if not api_key or not isinstance(api_key, str):
             return None
-        digest = cls._digest_for(api_key, app_secret)
-        try:
-            key = await cls.objects.filter(key_hash=digest).first()
-        except Exception:  # pragma: no cover - defensive
-            from .logger import get_logger
+        key: Optional["APIKey"] = None
+        for digest in security.api_key_digests(
+            api_key, app_secret=app_secret, secondary_secrets=secondary_secrets
+        ):
+            try:
+                key = await cls.objects.filter(key_hash=digest).first()
+            except Exception:  # pragma: no cover - defensive
+                from .logger import get_logger
 
-            get_logger().error("Error looking up API key digest")
-            return None
+                get_logger().error("Error looking up API key digest")
+                return None
+            if key is not None:
+                break
 
         key = cls._check_state(key)
         if key is None:
@@ -1087,6 +1193,10 @@ class APIKey(Document):
         key._touch()
         await key.save()
         return key
+
+    def allows_ip(self, ip_address: Optional[str]) -> bool:
+        """True when ``ip_address`` satisfies ``allowed_ips``."""
+        return security.ip_in_allowlist(ip_address, self.allowed_ips)
 
     def is_usable(self) -> bool:
         """True when this key would still authenticate."""
@@ -1175,6 +1285,10 @@ class SecurityEvent(Document):
         "identity_linked", "identity_unlinked",
         "session_created", "session_rotated", "session_revoked",
         "sessions_revoked_all",
+        # Service accounts & upgraded API keys (v0.3.0)
+        "service_account_created", "service_account_updated",
+        "service_account_deactivated", "service_account_activated",
+        "api_key_ip_denied",
     ]
 
     event_type = ChoiceField(choices=EVENT_TYPES, required=True, indexed=True)
@@ -2195,3 +2309,186 @@ class LockoutRecord(Document):
 
     class Meta:
         collection = "auth_lockouts"
+
+
+class ServiceAccount(Document):
+    """Non-human machine identity separate from human ``User`` records.
+
+    May be global (``org_id=None``) or scoped to a single ``Organization``.
+    Owns API keys via ``APIKey.service_account_id`` and carries optional RBAC
+    roles and wildcard scopes. ``created_by`` is a ``RecordIDField`` so custom
+    ``UserBuiltin`` subclasses keep working.
+    """
+
+    name = StringField(required=True, indexed=True)
+    org_id = RecordIDField(indexed=True)
+    #: Deterministic uniqueness key: ``"global:<name>"`` or ``"<org_id>:<name>"``.
+    account_key = StringField(required=True, indexed=True, unique=True)
+    description = StringField()
+    is_active = BooleanField(default=True, indexed=True)
+    roles = ListField(StringField(), default=list)
+    scopes = ListField(StringField(), default=list)
+    created_by = RecordIDField(indexed=True)
+    metadata = DictField(default=dict)
+    created_at = DateTimeField(default=_utcnow)
+    updated_at = DateTimeField(default=_utcnow)
+
+    class Meta:
+        collection = "service_accounts"
+
+    @staticmethod
+    def build_account_key(name: str, org_id: Optional[Any] = None) -> str:
+        clean_name = security.normalise_scope(name)
+        if not clean_name:
+            raise ValueError(
+                "service account name must be a non-empty identifier without spaces"
+            )
+        canonical_org = security.canonical_record_id(org_id)
+        prefix = canonical_org or "global"
+        return f"{prefix}:{clean_name}"
+
+    @classmethod
+    def _build(
+        cls,
+        name: str,
+        *,
+        org_id: Optional[Any] = None,
+        description: Optional[str] = None,
+        roles: Optional[Iterable[str]] = None,
+        scopes: Optional[Iterable[str]] = None,
+        created_by: Optional[Any] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> "ServiceAccount":
+        clean_name = security.normalise_scope(name)
+        if not clean_name:
+            raise ValueError(
+                "service account name must be a non-empty identifier without spaces"
+            )
+        canonical_org = security.canonical_record_id(org_id)
+        if org_id is not None and canonical_org is None:
+            raise ValueError(f"invalid org_id {org_id!r}")
+        return cls(
+            name=clean_name,
+            org_id=canonical_org,
+            account_key=cls.build_account_key(clean_name, canonical_org),
+            description=description,
+            is_active=True,
+            roles=_dedupe_clean_strings(roles),
+            scopes=_dedupe_clean_strings(scopes),
+            created_by=security.canonical_record_id(created_by),
+            metadata=metadata or {},
+        )
+
+    @classmethod
+    def create(
+        cls,
+        name: str,
+        *,
+        org_id: Optional[Any] = None,
+        description: Optional[str] = None,
+        roles: Optional[Iterable[str]] = None,
+        scopes: Optional[Iterable[str]] = None,
+        created_by: Optional[Any] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> "ServiceAccount":
+        """Create and persist a service account (sync)."""
+        account = cls._build(
+            name,
+            org_id=org_id,
+            description=description,
+            roles=roles,
+            scopes=scopes,
+            created_by=created_by,
+            metadata=metadata,
+        )
+        account.save_sync()
+        return account
+
+    @classmethod
+    async def create_async(
+        cls,
+        name: str,
+        *,
+        org_id: Optional[Any] = None,
+        description: Optional[str] = None,
+        roles: Optional[Iterable[str]] = None,
+        scopes: Optional[Iterable[str]] = None,
+        created_by: Optional[Any] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> "ServiceAccount":
+        """Create and persist a service account (async)."""
+        account = cls._build(
+            name,
+            org_id=org_id,
+            description=description,
+            roles=roles,
+            scopes=scopes,
+            created_by=created_by,
+            metadata=metadata,
+        )
+        await account.save()
+        return account
+
+    def get_api_keys(self) -> List[APIKey]:
+        """All API keys owned by this service account (sync)."""
+        return list(
+            APIKey.objects.filter_sync(service_account_id=self.id).all_sync()
+        )
+
+    async def get_api_keys_async(self) -> List[APIKey]:
+        """All API keys owned by this service account (async)."""
+        return list(await APIKey.objects.filter(service_account_id=self.id).all())
+
+    def get_active_api_keys(self) -> List[APIKey]:
+        """Usable API keys owned by this service account (sync)."""
+        return [key for key in self.get_api_keys() if key.is_usable()]
+
+    async def get_active_api_keys_async(self) -> List[APIKey]:
+        """Usable API keys owned by this service account (async)."""
+        return [key for key in await self.get_api_keys_async() if key.is_usable()]
+
+    def create_api_key(
+        self,
+        name: str,
+        expires_in_days: int = 365,
+        scopes: Optional[List[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        *,
+        allowed_ips: Optional[Iterable[str]] = None,
+        key_prefix: Optional[str] = "sea_sa",
+    ) -> Dict[str, Any]:
+        """Issue an API key for this service account (sync)."""
+        return APIKey.create(
+            user=None,
+            service_account=self,
+            name=name,
+            expires_at=_utcnow() + timedelta(days=expires_in_days),
+            scopes=scopes if scopes is not None else (self.scopes or ["read"]),
+            metadata=metadata or {},
+            org_id=self.org_id,
+            allowed_ips=allowed_ips,
+            key_prefix=key_prefix,
+        )
+
+    async def create_api_key_async(
+        self,
+        name: str,
+        expires_in_days: int = 365,
+        scopes: Optional[List[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        *,
+        allowed_ips: Optional[Iterable[str]] = None,
+        key_prefix: Optional[str] = "sea_sa",
+    ) -> Dict[str, Any]:
+        """Issue an API key for this service account (async)."""
+        return await APIKey.create_async(
+            user=None,
+            service_account=self,
+            name=name,
+            expires_at=_utcnow() + timedelta(days=expires_in_days),
+            scopes=scopes if scopes is not None else (self.scopes or ["read"]),
+            metadata=metadata or {},
+            org_id=self.org_id,
+            allowed_ips=allowed_ips,
+            key_prefix=key_prefix,
+        )

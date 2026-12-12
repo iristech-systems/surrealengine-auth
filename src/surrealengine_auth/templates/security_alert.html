@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Security Alert{% endblock %}
+{% block content %}
+<h1>Security Alert</h1>
+<p>Hello {{ user.username }},</p>
+<p>We detected the following security event on your account: <strong>{{ event_summary }}</strong>.</p>
+
+{% if ip_address or user_agent %}
+<div class="meta">
+    {% if ip_address %}<p style="margin: 0 0 4px 0;"><strong>IP address:</strong> {{ ip_address }}</p>{% endif %}
+    {% if user_agent %}<p style="margin: 0;"><strong>Device / Client:</strong> {{ user_agent }}</p>{% endif %}
+</div>
+{% endif %}
+
+{% if action_url %}
+<p><a href="{{ action_url }}" class="button">Review Account Security</a></p>
+{% endif %}
+
+<p>If this was you, no further action is needed. If you do not recognize this activity, change your password and revoke active sessions immediately.</p>
+{% endblock %}

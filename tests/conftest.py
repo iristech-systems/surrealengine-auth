@@ -19,6 +19,7 @@ from surrealengine_auth.models import (
     OrgMembership,
     Role,
     SecurityEvent,
+    ServiceAccount,
     User,
     UserIdentity,
     UserSession,
@@ -38,6 +39,7 @@ _TEST_MODELS = (
     UserIdentity,
     UserSession,
     LockoutRecord,
+    ServiceAccount,
 )
 
 
@@ -84,7 +86,7 @@ def reset_service_state():
     SurrealEngineAuth._user_class = User
     # Through the public API: the secret is also read from AppSecretConfig when
     # keying digests, and poking the private attribute skipped that.
-    SurrealEngineAuth.configure_app_secret(TEST_SECRET)
+    SurrealEngineAuth.configure_app_secret(TEST_SECRET, secondary_secrets=())
     SurrealEngineAuth.max_attempts = 5
     security.TokenConfig.configure(TEST_SECRET)
     yield
