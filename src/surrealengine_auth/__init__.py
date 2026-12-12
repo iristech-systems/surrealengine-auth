@@ -22,7 +22,8 @@ Register and sign in::
 
     user = SurrealEngineAuth.authenticate("alice", "hunter2")
 
-API keys are bare UUID4 strings, stored only as digests::
+API keys default to prefixed high-entropy tokens (legacy v0.2.0 bare UUID4
+keys remain valid) and are stored only as keyed digests::
 
     created = SurrealEngineAuth.create_api_key(user, name="CI", scopes=["read"])
     api_key = created["api_key"]  # shown once, never recoverable again
@@ -81,4 +82,4 @@ __all__ = [
     "security",
 ]
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

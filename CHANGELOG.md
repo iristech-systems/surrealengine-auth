@@ -1,5 +1,106 @@
 # Changelog
 
+## 0.3.0
+
+Multi-tenancy, RBAC, decoupled identities, DB-backed sessions & lockouts,
+service accounts, upgraded API keys, community email suite, and SurrealDB 4
+schema convergence. Targets `surrealengine>=2.2.1,<3` (`surrealdb>=3.0.0,<4`,
+including the embedded SurrealDB 4.0 engine).
+
+**Upgrading from 0.2.x:** Zero manual data migration is required. Run
+`SurrealEngineAuth.setup_database()` (or `setup_database_async()`) once on
+startup. Existing Argon2id / PBKDF2 passwords, v0.2.0 bare UUID4 API keys,
+`security_event` rows, and custom `UserBuiltin` subclasses keep working
+seamlessly.
+
+### Added
+
+- **SurrealDB 4 schema convergence:** `setup_database()` /
+  `setup_database_async()` automatically emit SurrealDB 4 compatibility-level-4
+  `MIGRATE EXISTING ROWS` clauses and temporarily drop/restore blocking indexes
+  when converging populated `SCHEMAFULL` tables, while staying compatible with
+  SurrealDB 3.x servers.
+- **Multi-tenancy & RBAC:** New `Organization` (`organizations`), `Role`
+  (`roles`), and `OrgMembership` (`org_memberships`) models plus full
+  sync/async management and authorization helpers on `SurrealEngineAuth`
+  (`create_organization`, `create_role`, `add_org_member`, `has_permission`,
+  `require_permission`, and wildcard permission/scope matching such as `cms:*`
+  in `security.py`). Multi-tenancy is opt-in (`org_id=None` remains valid
+  everywhere).
+- **Decoupled identities & federated users:** New `UserIdentity`
+  (`user_identities`) model, `UserBuiltin.create_federated_user()` /
+  `create_federated_user_async()`, and service-level identity linking/unlinking
+  (`link_identity`, `unlink_identity`, `list_user_identities`,
+  `get_user_by_identity`). `UserBuiltin.password_hash` is now optional (running
+  a dummy hash check when `None` to preserve constant-time failure behavior),
+  and existing password users receive a `"local"` `UserIdentity` lazily on
+  login.
+- **DB-backed revocable sessions:** New `UserSession` (`user_sessions`) model
+  with hashed session tokens (`token_hash` omitted from `to_dict()`), sliding
+  idle and absolute TTLs (with per-organization overrides), token rotation
+  (`rotate_session`), and revocation (`revoke_session`, `revoke_all_sessions`),
+  automatically wired into `change_password` and `deactivate_user`.
+- **Shared DB-backed brute-force lockouts:** New `LockoutRecord`
+  (`auth_lockouts`) model replaces process-local lockout counters so rate
+  limiting and lockouts are consistent across multi-worker deployments.
+- **Service accounts & upgraded API keys:**
+  - New `ServiceAccount` (`service_accounts`) model and full sync/async CRUD
+    and key issuance (`create_service_account`,
+    `create_service_account_api_key`, etc.).
+  - Prefixed high-entropy API keys (`sea_live_<id>_<secret>` for users,
+    `sea_sa_<id>_<secret>` for service accounts) alongside zero-invalidation
+    verification of legacy v0.2.0 bare UUID4 keys.
+  - Per-key IPv4/IPv6/CIDR allowlists (`allowed_ips`), enforced wildcard scopes
+    (`required_scopes`), optional tenant binding (`org_id`),
+    `authenticate_api_key_context()` / `_async`, and zero-downtime dual-secret
+    rotation via `configure_app_secret(..., secondary_secrets=[...])`.
+- **Upgraded community email suite:**
+  - `EmailService` now supports a pluggable sync or async `transport` callable
+    (for SES, Postmark, Resend, SendGrid, or job queues), branding (`app_name`,
+    `default_context`), RFC 5322 `Date` / `Message-ID` / `Reply-To` /
+    `Auto-Submitted: auto-generated` headers, SMTP header injection guards, and
+    `render_template()`.
+  - New bundled responsive HTML + plain-text templates: `password_reset`,
+    `org_invitation`, and `security_alert` (in addition to refreshed
+    `confirmation`, `two_factor`, and `passwordless_login`), all sharing a
+    Jinja2 `base.html` layout with `ChoiceLoader` support so custom
+    `templates_dir` directories can override just `base.html` or a single
+    template.
+  - Added missing async service parity: `send_confirmation_email_async`,
+    `confirm_email_async`, `setup_two_factor_async`, `verify_two_factor_async`,
+    `disable_two_factor_async`, `authenticate_with_two_factor_async`,
+    `send_passwordless_login_link_async`,
+    `authenticate_with_login_token_async`, and `activate_user_async`.
+- **Expanded audit log:** `SecurityEvent` adds optional `org_id` and
+  `actor_type` (`user`, `service_account`, `oauth_client`, `system`) plus new
+  `EVENT_TYPES` for organizations, roles, identities, sessions, service
+  accounts, scope denials, and API key IP denials.
+
+### Fixed
+
+- **Email 2FA enforcement in `authenticate_with_two_factor`:** Users with
+  `tf_primary_method="email"` (and `totp_secret=None`) previously bypassed
+  second-factor verification; email 2FA codes are now enforced consistently.
+- **Email change hardening:** Updating `user.email` via `update_user` /
+  `update_user_async` now clears `confirmed_at`, confirmation tokens, and
+  pending emailed 2FA codes so an unverified address cannot inherit prior
+  confirmation state.
+- **Pluggable `UserBuiltin` consistency:** `confirm_email` and
+  `authenticate_with_login_token` now query the configured `cls._user_class`
+  instead of hardcoding `User`.
+- **Dynamic passwordless expiry rendering:** Passwordless login emails now
+  render the actual configured token expiry rather than a hardcoded window.
+- **Expanded `PROTECTED_FIELDS`:** `update_user` blocks mass-assignment of
+  additional security-sensitive fields.
+
+### Changed
+
+- Requires `surrealengine>=2.2.1,<3` and `surrealdb>=3.0.0,<4`.
+- `get_email_service()` reads additional optional environment variables:
+  `SMTP_APP_NAME`, `SMTP_REPLY_TO`, `SMTP_TIMEOUT`, and `SMTP_TEMPLATES_DIR`.
+- Newly created API keys default to the prefixed `sea_live_...` format; pass
+  `key_prefix=None` if bare UUID4 keys are explicitly required.
+
 ## 0.2.0
 
 SurrealEngine 2.x release. Python 3.11+.
